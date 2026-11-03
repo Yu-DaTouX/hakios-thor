@@ -1,0 +1,6 @@
+# devices/thor/drivers/gpu/conf: the Xiaomi 12S Ultra's own display drivers (docs/porting/drivers.md).
+
+driver THORDPU
+	file    bsd/dev/hakios.thordpu.c
+	help    the display controller as the boot loader leaves it: how often the command-mode panel is refreshed
+	help    (thor_dpu=1, reads only; thor_dpu_ar=N sets the autorefresh to every Nth tearing signal)

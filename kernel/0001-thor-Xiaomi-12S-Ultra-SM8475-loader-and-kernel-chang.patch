@@ -1,0 +1,4178 @@
+From 2c507cae8f8348ce2ccb401eee5c63c1601480f2 Mon Sep 17 00:00:00 2001
+From: Yu-DaTouX <174885674+Yu-DaTouX@users.noreply.github.com>
+Date: Wed, 4 Nov 2026 00:10:23 +1100
+Subject: [PATCH] thor (Xiaomi 12S Ultra, SM8475): loader and kernel changes
+ for the iOS 16.5 home screen
+
+xnuloader: the thor platform under its Silicium UEFI; the apps SMMU's stale SID-0 stream match
+cleared before the first USB DMA (thor_smmu_fix_usb); USB restarted after the kernel returns
+(thor_usb_restart); the last run's kernel log kept for "oem log"; UFS read-only diagnostics.
+cpufreq: the EPSS and RSC addresses from soc_epss= / soc_rsc= (defaults stay the POCO X5 Pro's).
+gic_v3_irq, loader_return, ufs/ufshc: what the thor bring-up needed.
+devices/manifest.conf: thor (https://github.com/Yu-DaTouX/hakios-thor, cloned into devices/thor).
+---
+ .gitignore                            |   1 +
+ devices/manifest.conf                 |   4 +
+ drivers/power/hakios.cpufreq.c        |  13 +-
+ drivers/storage/hakios.ufs.c          |  13 +-
+ drivers/storage/hakios.ufshc.c        |  61 +-
+ drivers/storage/hakios.ufshc.h        |   1 +
+ tools/loader-platform-test.py         | 106 +++
+ tools/loader_platform_test.c          | 281 ++++++++
+ tools/test-loader-checkpoint-log.py   | 126 ++++
+ tools/test-loader-early-return.py     |  77 +++
+ tools/test-thor-loader.py             | 159 +++++
+ tools/test-thor-ufs-probe.py          | 508 ++++++++++++++
+ tools/test-ufs-restore.py             | 245 +++++++
+ xnu/files/osfmk/arm64/gic_v3_irq.c    |  46 +-
+ xnu/files/osfmk/arm64/loader_return.c |  21 +-
+ xnu/hakios.patch                      | 508 +++++++++++++-
+ xnuloader/efi.h                       |   1 +
+ xnuloader/firmware.h                  | 136 ++++
+ xnuloader/loader.c                    | 952 ++++++++++++++++++++++++--
+ 19 files changed, 3177 insertions(+), 82 deletions(-)
+ create mode 100644 tools/loader-platform-test.py
+ create mode 100644 tools/loader_platform_test.c
+ create mode 100644 tools/test-loader-checkpoint-log.py
+ create mode 100644 tools/test-loader-early-return.py
+ create mode 100644 tools/test-thor-loader.py
+ create mode 100644 tools/test-thor-ufs-probe.py
+ create mode 100644 tools/test-ufs-restore.py
+ create mode 100644 xnuloader/firmware.h
+
+diff --git a/.gitignore b/.gitignore
+index d9687e1..6a21fc2 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -46,6 +46,7 @@ __pycache__/
+ /xnuloader/*
+ !/xnuloader/build.sh
+ !/xnuloader/efi.h
++!/xnuloader/firmware.h
+ !/xnuloader/loader.c
+ !/xnuloader/mkidentity.py
+ !/xnuloader/mkpayload.py
+diff --git a/devices/manifest.conf b/devices/manifest.conf
+index 60616fe..b5ef43f 100644
+--- a/devices/manifest.conf
++++ b/devices/manifest.conf
+@@ -13,6 +13,10 @@ device redwood
+ 	repository  https://github.com/oosexgang/hakios-sm7325.git
+ 	revision    a8e7a875f2f0f1d9cd04294f5877f62fa55aa32a
+ 
++# Xiaomi 12S Ultra (SM8475): https://github.com/Yu-DaTouX/hakios-thor, cloned into devices/thor.
++device thor
++	path        devices/thor
++
+ device qemu
+ 	path        devices/qemu
+ 
+diff --git a/drivers/power/hakios.cpufreq.c b/drivers/power/hakios.cpufreq.c
+index 8b04828..35e1206 100644
+--- a/drivers/power/hakios.cpufreq.c
++++ b/drivers/power/hakios.cpufreq.c
+@@ -54,7 +54,14 @@ tell(const char *format, ...)
+ 	}
+ }
+ 
+-#define EPSS_PHYS               0x18591000UL    /* three groups ("domains") of 0x1000: small cores, big, biggest */
++/*
++ * Another SoC of the family: boot-args soc_epss=PA (the first group's registers; SM8475: 0x17d91000, its device tree's
++ * qcom,cpufreq-hw "freq-domain0") and soc_rsc=PA (the application processor's RSC, DRV 2; SM8475: 0x17a20000). The
++ * defaults are SM7325's (redwood). Read in hakios_cpufreq_init(), before anything is mapped.
++ */
++static uint64_t epss_phys = 0x18591000ULL;     /* three groups ("domains") of 0x1000: small cores, big, biggest */
++static uint64_t rsc_phys = 0x18220000ULL;
++#define EPSS_PHYS               ((vm_offset_t)epss_phys)
+ #define EPSS_DOMAIN_SIZE        0x1000UL
+ #define EPSS_DOMAINS            3
+ #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
+@@ -380,7 +387,7 @@ ddr_look(void)
+  * each (sc7280's qcom,tcs-config): every command with an address, and which of them go to the BCMs
+  * above -- the bandwidth it asked for, and that is in force whenever the processors are awake.
+  */
+-#define RSC_PHYS                0x18220000UL
++#define RSC_PHYS                ((vm_offset_t)rsc_phys)
+ #define RSC_SIZE                0x10000UL
+ #define RSC_TCS(n, reg)         (0xd00 + 0x2a0 * (n) + (reg))
+ #define RSC_TCS_COUNT           9
+@@ -562,6 +569,8 @@ hakios_cpufreq_init(void)
+ 	const ml_topology_info_t *topology = ml_get_topology_info();
+ 	uint32_t enabled = 0, membench = 0, cores[EPSS_DOMAINS] = { 0 }, before, here;
+ 
++	PE_parse_boot_argn("soc_epss", &epss_phys, sizeof(epss_phys));
++	PE_parse_boot_argn("soc_rsc", &rsc_phys, sizeof(rsc_phys));
+ 	load_start();
+ 	enabled = 2;
+ 	PE_parse_boot_argn("ddr", &enabled, sizeof(enabled));
+diff --git a/drivers/storage/hakios.ufs.c b/drivers/storage/hakios.ufs.c
+index c4b6686..41250ef 100644
+--- a/drivers/storage/hakios.ufs.c
++++ b/drivers/storage/hakios.ufs.c
+@@ -323,7 +323,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
+ 	uint32_t seq = ++ufs_seq;
+ 	int64_t status;
+ 
+-	if (ufs_dead) {
++	if (ufs_dead || ufshc_recovery_failed()) {
+ 		return EIO;
+ 	}
+ 	if (op == BLOCK_OP_READ) {
+@@ -485,7 +485,7 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ 			return ENOMEM;
+ 		}
+ 	}
+-	if (ufshc_list_in()) {
++	if (ufs_dead || ufshc_recovery_failed() || ufshc_list_in()) {
+ 		/* this kernel's own transfer list is in the controller: UEFI's driver must not be asked to ring */
+ 		if (ufs_mailbox_refused++ < 4) {
+ 			printf("ufs: %s: not asked of the loader while this kernel's own transfer list is in\n",
+@@ -551,6 +551,7 @@ ufs_native_out(const char *why)
+ 
+ 	lck_mtx_lock(&ufs_lock);
+ 	error = ufshc_switch_out(why);
++	if (error || ufshc_recovery_failed()) ufs_dead = true;
+ 	lck_mtx_unlock(&ufs_lock);
+ 	return error;
+ }
+@@ -585,7 +586,7 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
+ 			printf("ufs: %s: bytes %llu..%llu: this kernel's own read failed (%d); through the loader from now on\n",
+ 			    ufs_page->part[part].name, offset, offset + len - 1, error);
+ 		}
+-		ufs_native_out("a read failed");
++		if (ufs_native_out("a read failed")) return EIO;
+ 	}
+ 	return ufs_read_mailbox(part, offset, dst, len);
+ }
+@@ -634,7 +635,7 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
+ 		ufs_write_out = true;
+ 		if (ufs_write_was_native) {
+ 			ufs_native_on = false;
+-			ufs_native_out("writing the data volume into darwin");
++			error = ufs_native_out("writing the data volume into darwin");
+ 		}
+ 	}
+ 	while (len > 0 && error == 0) {
+@@ -644,7 +645,7 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
+ 			count = per;
+ 		}
+ 		lck_mtx_lock(&ufs_lock);
+-		if (ufshc_list_in()) {
++		if (ufs_dead || ufshc_recovery_failed() || ufshc_list_in()) {
+ 			/* it did not go out after all: UEFI's driver must not be asked to ring */
+ 			error = EIO;
+ 		} else {
+@@ -713,7 +714,7 @@ ufs_data_flush(void)
+ 	lck_mtx_lock(&ufs_write_mtx);
+ 	lck_mtx_lock(&ufs_lock);
+ 	/* one block in bounds, for the loader's checks; nothing of it is touched */
+-	error = ufshc_list_in() ? EIO : ufs_request(BLOCK_OP_FLUSH, (uint32_t)ufs_write_part, UFS_WRITE_FIRST, 1, NULL, NULL);
++	error = ufs_dead || ufshc_recovery_failed() || ufshc_list_in() ? EIO : ufs_request(BLOCK_OP_FLUSH, (uint32_t)ufs_write_part, UFS_WRITE_FIRST, 1, NULL, NULL);
+ 	lck_mtx_unlock(&ufs_lock);
+ 	lck_mtx_unlock(&ufs_write_mtx);
+ 	return error;
+diff --git a/drivers/storage/hakios.ufshc.c b/drivers/storage/hakios.ufshc.c
+index 3f45b99..cfc7033 100644
+--- a/drivers/storage/hakios.ufshc.c
++++ b/drivers/storage/hakios.ufshc.c
+@@ -158,6 +158,7 @@ static uint32_t hc_lun_mask = 1;                /* the logical units reads may g
+ static bool hc_usable;
+ static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
+ static volatile bool hc_in, hc_closed, hc_dead;
++static bool hc_restore_failed;          /* latched: uncertain ownership must never be retried */
+ static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
+ static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
+ static uint64_t hc_switch_in_count, hc_switch_out_count;
+@@ -902,31 +903,43 @@ struct hc_put_back_result {
+  * not finish (every slot of this list is this kernel's), the list stopped, UEFI's address
+  * written, the list started, read back. Interrupts off, no locks, no printing (the quiesce).
+  */
++static bool
++hc_owns_list(void)
++{
++	return hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
++	       (hc_read(UFSHC_HCE) & 1) && hc_read(UFSHC_UTMRLDBR) == 0;
++}
++
+ static void
+ hc_put_back(struct hc_put_back_result *r)
+ {
+ 	uint64_t t;
+ 
+ 	bzero(r, sizeof(*r));
++	if (hc_restore_failed) return;
++	if (!hc_owns_list()) goto refused;
+ 	for (t = mach_absolute_time(); (r->db_before = hc_read(UFSHC_UTRLDBR)) != 0 && hc_us_since(t) < 1000000;) {
+ 		__builtin_arm_yield();
+ 	}
+-	if (r->db_before != 0 && hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi) {
++	if (!hc_owns_list()) goto refused;
++	if (r->db_before != 0) {
+ 		r->cleared = true;
+ 		hc_write(UFSHC_UTRLCLR, 0);
+ 		for (t = mach_absolute_time(); (r->db_after_clear = hc_read(UFSHC_UTRLDBR)) != 0 && hc_us_since(t) < 1000000;) {
+ 			__builtin_arm_yield();
+ 		}
+ 	}
+-	/* the completion notifications this kernel's requests left: exactly those bits, written with ones */
+-	r->cnr_ours = hc_read(UFSHC_UTRLCNR) & ~hc_cnr_in;
+-	if (r->cnr_ours != 0) {
+-		hc_write(UFSHC_UTRLCNR, r->cnr_ours);
+-	}
++	if (!hc_owns_list() || hc_read(UFSHC_UTRLDBR) != 0) goto refused;
+ 	hc_write(UFSHC_UTRLRSR, 0);
+ 	for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLRSR) & 1) && hc_us_since(t) < 5000;) {
+ 		__builtin_arm_yield();
+ 	}
++	/* Never repoint a running/busy list, or acknowledge a different owner's completions. */
++	if (!hc_owns_list() || (hc_read(UFSHC_UTRLRSR) & 1) || hc_read(UFSHC_UTRLDBR) != 0) goto refused;
++	r->cnr_ours = hc_read(UFSHC_UTRLCNR) & ~hc_cnr_in;
++	if (r->cnr_ours != 0) {
++		hc_write(UFSHC_UTRLCNR, r->cnr_ours);
++	}
+ 	hc_write(UFSHC_UTRLBA, hc_loader.uefi_lo);
+ 	hc_write(UFSHC_UTRLBAU, hc_loader.uefi_hi);
+ 	hc_write(UFSHC_UTRLRSR, 1);
+@@ -936,12 +949,16 @@ hc_put_back(struct hc_put_back_result *r)
+ 	r->db = hc_read(UFSHC_UTRLDBR);
+ 	r->is = hc_read(UFSHC_IS);
+ 	r->cnr = hc_read(UFSHC_UTRLCNR);
+-	r->ok = r->lo == hc_loader.uefi_lo && r->hi == hc_loader.uefi_hi && (r->rsr & 1);
++	r->ok = r->lo == hc_loader.uefi_lo && r->hi == hc_loader.uefi_hi && (r->rsr & 1) &&
++	    r->db == 0 && hc_read(UFSHC_UTMRLDBR) == 0 && (hc_read(UFSHC_HCE) & 1);
+ 	if (r->ok) {
+ 		*hc_loader.list_in = 0;
+ 		(*hc_loader.switched_out)++;
+ 		hc_switch_out_count++;
++		return;
+ 	}
++refused:
++	hc_restore_failed = true;
+ }
+ 
+ static void
+@@ -973,7 +990,7 @@ ufshc_switch_in(bool prove)
+ 	boolean_t istate;
+ 	bool undone = false;
+ 
+-	if (!hc_usable || hc_dead || hc_closed) {
++	if (!hc_usable || hc_dead || hc_closed || hc_restore_failed) {
+ 		return ENXIO;
+ 	}
+ 	lck_mtx_lock(&hc_lock);
+@@ -995,8 +1012,8 @@ ufshc_switch_in(bool prove)
+ 	if (no == NULL) {
+ 		if (lo != hc_loader.uefi_lo || hi != hc_loader.uefi_hi) {
+ 			no = "the controller's list is not UEFI's";
+-		} else if (db != 0) {
+-			no = "a request in flight";
++		} else if (db != 0 || hc_read(UFSHC_UTMRLDBR) != 0 || !(hc_read(UFSHC_HCE) & 1)) {
++			no = "a request in flight, or controller disabled";
+ 		} else if ((rsr & 1) == 0 || (hcs & HCS_UTRLRDY) == 0) {
+ 			no = "the list is not running, or not ready";
+ 		}
+@@ -1010,9 +1027,11 @@ ufshc_switch_in(bool prove)
+ 		for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLRSR) & 1) && hc_us_since(t) < 5000;) {
+ 			__builtin_arm_yield();
+ 		}
+-		if (hc_read(UFSHC_UTRLRSR) & 1) {
+-			no = "the list did not stop";
+-			hc_write(UFSHC_UTRLRSR, 1);     /* (UEFI's list, running, as it was) */
++		if ((hc_read(UFSHC_UTRLRSR) & 1) || hc_read(UFSHC_UTRLBA) != hc_loader.uefi_lo ||
++		    hc_read(UFSHC_UTRLBAU) != hc_loader.uefi_hi || hc_read(UFSHC_UTRLDBR) != 0 ||
++		    hc_read(UFSHC_UTMRLDBR) != 0 || !(hc_read(UFSHC_HCE) & 1)) {
++			no = "the old list did not stop cleanly, or its ownership changed";
++			hc_restore_failed = true;
+ 		} else {
+ 			hc_write(UFSHC_UTRLBA, hc_list_lo);
+ 			hc_write(UFSHC_UTRLBAU, hc_list_hi);
+@@ -1037,8 +1056,10 @@ ufshc_switch_in(bool prove)
+ 	lck_mtx_unlock(&hc_lock);
+ 	if (undone) {
+ 		hc_put_back_print("undoing", &undo, false);
++		if (!undo.ok) hc_off();
+ 	}
+ 	if (no != NULL) {
++		if (hc_restore_failed) hc_off();
+ 		hc_say("ufs: native: this kernel's list not put in: %s (list %08x:%08x, doorbell %08x, run %08x, HCS %08x; UEFI's "
+ 		    "slot 0 %08x, CDB %02x)\n", no, hi, lo, db, rsr, hcs, uefi_dw0, uefi_upiu[16]);
+ 		return EIO;
+@@ -1069,7 +1090,7 @@ ufshc_switch_out(const char *why)
+ 	lck_mtx_lock(&hc_lock);
+ 	if (!hc_in) {
+ 		lck_mtx_unlock(&hc_lock);
+-		return 0;
++		return hc_dead ? EIO : 0;
+ 	}
+ 	hc_in = false;                          /* nothing more is rung */
+ 	wakeup(&hc_free);
+@@ -1097,6 +1118,12 @@ ufshc_list_in(void)
+ 	return hc_in;
+ }
+ 
++bool
++ufshc_recovery_failed(void)
++{
++	return hc_restore_failed;
++}
++
+ bool
+ ufshc_available(void)
+ {
+@@ -1325,7 +1352,7 @@ hakios_ufs_quiesce(void)
+ 			hc_say_late("> %s%s", line, line[0] != 0 && line[strlen(line) - 1] == '\n' ? "" : "...\n");
+ 		}
+ 	}
+-	if (!hc_usable) {
++	if (!hc_usable || hc_restore_failed) {
+ 		return;
+ 	}
+ 	hc_closed = true;
+@@ -1333,7 +1360,8 @@ hakios_ufs_quiesce(void)
+ 	hc_say_late("ufs: native: at the end: entered with doorbell %08x, %u reads of this kernel's in flight, its list %s\n",
+ 	    hc_read(UFSHC_UTRLDBR), hc_in_flight, hc_in ? "in" : "out");
+ 	if (!hc_in && hc_read(UFSHC_UTRLBA) == hc_loader.uefi_lo && hc_read(UFSHC_UTRLBAU) == hc_loader.uefi_hi &&
+-	    (hc_read(UFSHC_UTRLRSR) & 1)) {
++	    (hc_read(UFSHC_UTRLRSR) & 1) && hc_read(UFSHC_UTRLDBR) == 0 && hc_read(UFSHC_UTMRLDBR) == 0 &&
++	    (hc_read(UFSHC_HCE) & 1)) {
+ 		hc_say_late("ufs: native: at the end: UEFI's list is in (doorbell %08x)\n", hc_read(UFSHC_UTRLDBR));
+ 		hc_report("at the end", true);
+ 		return;
+@@ -1346,6 +1374,7 @@ hakios_ufs_quiesce(void)
+ 		return;
+ 	}
+ 	hc_put_back(&r);
++	if (!r.ok) hc_dead = true;
+ 	hc_put_back_print("at the end", &r, true);
+ 	hc_report("at the end", true);
+ }
+diff --git a/drivers/storage/hakios.ufshc.h b/drivers/storage/hakios.ufshc.h
+index 7b29ce8..e811263 100644
+--- a/drivers/storage/hakios.ufshc.h
++++ b/drivers/storage/hakios.ufshc.h
+@@ -25,6 +25,7 @@ void ufshc_set_luns(uint32_t mask);
+ int ufshc_switch_in(bool prove);
+ int ufshc_switch_out(const char *why);
+ bool ufshc_list_in(void);
++bool ufshc_recovery_failed(void);
+ int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
+ void ufshc_report(const char *when);
+ void hakios_ufs_quiesce(void);
+diff --git a/tools/loader-platform-test.py b/tools/loader-platform-test.py
+new file mode 100644
+index 0000000..f88bf97
+--- /dev/null
++++ b/tools/loader-platform-test.py
+@@ -0,0 +1,106 @@
++#!/usr/bin/env python3
++"""Compile and run host-only tests of the actual loader/GIC functions; no device access.
++
++Windows uses an existing Visual Studio C compiler; Linux/macOS use cc.
++Only generated fixtures and extracted production snippets go into a temporary directory.
++"""
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++
++from fdtbuild import fdt, compat
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def function(source, name):
++    matches = re.findall(r"^static [^\n]+\n" + name + r"\([^)]*\)\n\{.*?^\}\n", source, re.M | re.S)
++    if len(matches) != 1:
++        raise RuntimeError("expected one production function: " + name)
++    return matches[0]
++
++
++def compiler_environment():
++    env = dict(os.environ)
++    if os.name != "nt":
++        cc = shutil.which("cc")
++        if not cc:
++            raise SystemExit("A host C compiler is required; no tests were run.")
++        return cc, env
++    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
++    install = subprocess.check_output([str(vswhere), "-latest", "-products", "*", "-requires",
++                                      "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"],
++                                     text=True).strip()
++    if not install:
++        raise SystemExit("An existing Visual Studio C compiler is required; no tests were run.")
++    vcvars = Path(install) / "VC/Auxiliary/Build/vcvars64.bat"
++    # Pass a raw Windows command line: list2cmdline would backslash-escape cmd.exe's nested quotes.
++    command = f'cmd.exe /d /s /c "call "{vcvars}" >nul && set INCLUDE && set LIB && set LIBPATH && set PATH"'
++    out = subprocess.check_output(command, encoding="mbcs", errors="replace")
++    for line in out.splitlines():
++        key, sep, value = line.partition("=")
++        if sep and key.upper() in ("INCLUDE", "LIB", "LIBPATH", "PATH"):
++            env[key.upper()] = value
++    cc = shutil.which("cl.exe", path=env["PATH"])
++    if not cc:
++        raise SystemExit("vcvars64 did not provide cl.exe; no tests were run.")
++    return cc, env
++
++
++def main():
++    loader = (ROOT / "xnuloader/loader.c").read_text(encoding="utf-8")
++    kernel = (ROOT / "xnu/files/osfmk/arm64/gic_v3_irq.c").read_text(encoding="utf-8")
++    entry = loader.split("efi_main(efi_handle image, efi_system_table *st)", 1)[1]
++    guard = "if (EFI_ERROR(select_platform())) return EFI_UNSUPPORTED;"
++    if guard not in entry or any(entry.index(guard) > entry.index(token) for token in
++                                 ("PAYLOAD_BASE", "print_banner()", "install_exception_hook()", "wdt_arm()")):
++        raise RuntimeError("Unknown-platform guard must precede payload access and platform side effects.")
++    platform = "struct platform {" + loader.split("struct platform {", 1)[1].split("/* ------------------------------------------------------------------------ */", 1)[0]
++    gic = loader.split('\tdt_begin(&w, "gic");', 1)[1].split('\tdt_end(&w);', 1)[0]
++    writer = "struct dt_writer {" + loader.split("struct dt_writer {", 1)[1].split("\n};", 1)[0] + "\n};\n"
++    production = writer + function(loader, "str_len")
++    production += "\n".join(function(loader, name) for name in ("dt_prop", "dt_prop_str", "dt_prop_u64", "dt_begin", "dt_end"))
++    production += platform + function(loader, "select_platform")
++    production += ('\nstatic void emit_gic(const struct platform *plat) {\n'
++                   'struct dt_writer w = { .base = (uint8_t *)emitted_tree, .cur = (uint8_t *)emitted_tree, '
++                   '.end = (uint8_t *)emitted_tree + sizeof(emitted_tree) };\n'
++                   'dt_begin(&w, "gic");\n' + gic + '\ndt_end(&w);\n'
++                   'if (w.overflow) abort();\nemitted_tree_size = (size_t)(w.cur - w.base);\ninspect_emitted();\n}\n')
++    defines = "\n".join(line for line in kernel.splitlines() if re.match(r"#define GICR_(FRAME_SIZE|TYPER|TYPER_LAST)\s", line))
++    gic_functions = defines + "\n" + "\n".join(function(kernel, name) for name in
++        ("gic_region_valid", "gic_redist_layout_valid", "gic_redist_stride_from_dt", "gic_find_redistributor"))
++    fixtures = {
++        "qemu_fdt": fdt({"": ({"compatible": compat("linux,dummy-virt")}, {})}),
++        "qemu_list_fdt": fdt({"": ({"compatible": compat("vendor,board", "linux,dummy-virt")}, {})}),
++        "phone_fdt": fdt({"": ({"compatible": compat("qcom,cape-mtp", "qcom,cape")}, {})}),
++        "child_fdt": fdt({"": ({}, {"child": ({"compatible": compat("linux,dummy-virt")}, {})})}),
++        "unterminated_fdt": fdt({"": ({"compatible": b"linux,dummy-virt"}, {})}),
++    }
++    cc, env = compiler_environment()
++    with tempfile.TemporaryDirectory(prefix="hakios-platform-test-") as tmp:
++        tmp = Path(tmp)
++        (tmp / "loader-under-test.inc").write_text(production, encoding="utf-8", newline="\n")
++        (tmp / "gic-under-test.inc").write_text(gic_functions, encoding="utf-8", newline="\n")
++        (tmp / "fixtures.inc").write_text("\n".join(
++            "static const unsigned char %s[] = {%s};" % (name, ",".join(str(b) for b in blob))
++            for name, blob in fixtures.items()), encoding="utf-8", newline="\n")
++        source = ROOT / "tools/loader_platform_test.c"
++        exe = tmp / ("platform_test.exe" if os.name == "nt" else "platform_test")
++        if os.name == "nt":
++            args = [cc, "/nologo", "/std:c11", "/W4", "/WX", "/Od", "/D_CRT_SECURE_NO_WARNINGS", "/I" + str(tmp),
++                    "/I" + str(ROOT / "xnuloader"), str(source), "/Fe:" + str(exe), "/Fo:" + str(tmp / "test.obj")]
++        else:
++            args = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O0", "-I" + str(tmp),
++                    "-I" + str(ROOT / "xnuloader"), str(source), "-o", str(exe)]
++        subprocess.run(args, cwd=tmp, env=env, check=True)
++        device_tree = ROOT.parent / "thor-preflight/device-tree.dtb"
++        subprocess.run([str(exe)] + ([str(device_tree)] if device_tree.exists() else []), check=True, env=env)
++    print("Production-function host tests passed; this is NOT an ARM64 build or a hardware boot test.")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/loader_platform_test.c b/tools/loader_platform_test.c
+new file mode 100644
+index 0000000..b039a5b
+--- /dev/null
++++ b/tools/loader_platform_test.c
+@@ -0,0 +1,281 @@
++/* Host RAM and fake UEFI tables only. Production functions are extracted by loader-platform-test.py. */
++#include <stdint.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <setjmp.h>
++#include "efi.h"
++#include "firmware.h"
++#include "fixtures.inc"
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } checks++; } while (0)
++static unsigned checks, ramfb_calls;
++static efi_system_table table, *ST = &table;
++static efi_boot_services services, *BS = &services;
++static efi_gop_mode_info mode_info = {0};
++static efi_gop_mode mode = {0};
++static efi_gop display = {0}, *GOP;
++static int have_gop, gop_error;
++static struct { uint64_t base; uint32_t width, height, stride; } SCREEN;
++struct platform;
++static const struct platform *PLAT;
++
++static efi_status locate_protocol(const efi_guid *guid, void *registration, void **out)
++{
++    (void)guid; (void)registration;
++    *out = have_gop ? &display : NULL;
++    return gop_error ? EFI_UNSUPPORTED : 0;
++}
++static void ramfb_phone_screen(void) { ramfb_calls++; }
++static void print(const char *format, ...) { (void)format; }
++static uint64_t emitted_reg[4], emitted_stride, emitted_tree[128];
++static size_t emitted_tree_size;
++static void inspect_emitted(void);
++#include "loader-under-test.inc"
++
++typedef uintptr_t vm_offset_t;
++typedef size_t vm_size_t;
++typedef void *DTEntry;
++#define kSuccess 0
++static uint64_t fake_mpidr, property_value;
++static unsigned property_size;
++static int property_present;
++static vm_offset_t gicr_base;
++static vm_size_t gicr_size, gicr_stride;
++static uint64_t redist_ram[0x200000 / sizeof(uint64_t)];
++static jmp_buf panic_env;
++#define __builtin_arm_rsr64(name) fake_mpidr
++#define panic(...) longjmp(panic_env, 1)
++static int SecureDTGetProperty(DTEntry entry, const char *name, const void **out, unsigned *size)
++{
++    if (entry != NULL) {
++        const uint8_t *tree = entry;
++        size_t offset = 8;
++        uint32_t count;
++        memcpy(&count, tree, sizeof(count));
++        for (uint32_t i = 0; i < count; i++) {
++            if (offset > emitted_tree_size || emitted_tree_size - offset < 36) return -1;
++            uint32_t length;
++            memcpy(&length, tree + offset + 32, sizeof(length));
++            if (length > emitted_tree_size - offset - 36) return -1;
++            if (strncmp((const char *)tree + offset, name, 32) == 0) {
++                *out = tree + offset + 36; *size = length; return kSuccess;
++            }
++            offset += 36 + ((size_t)length + 3) / 4 * 4;
++        }
++        return -1;
++    }
++    if (strcmp(name, "redistributor-stride") != 0) abort();
++    *out = &property_value;
++    *size = property_size;
++    return property_present ? kSuccess : -1;
++}
++#include "gic-under-test.inc"
++
++static void inspect_emitted(void)
++{
++    const void *value;
++    unsigned size;
++    if (SecureDTGetProperty(emitted_tree, "reg", &value, &size) != kSuccess || size != sizeof(emitted_reg)) abort();
++    memcpy(emitted_reg, value, size);
++    emitted_stride = gic_redist_stride_from_dt(emitted_tree, emitted_reg[3]);
++}
++
++static int stride_panics(uint64_t size)
++{
++    if (setjmp(panic_env)) return 1;
++    (void)gic_redist_stride_from_dt(NULL, size);
++    return 0;
++}
++static int scan_panics(void)
++{
++    if (setjmp(panic_env)) return 1;
++    (void)gic_find_redistributor();
++    return 0;
++}
++static void reset_display(uint64_t base)
++{
++    have_gop = base != 0; gop_error = 0;
++    mode_info.width = 1080; mode_info.height = 2400; mode_info.pixels_per_scanline = 1080;
++    mode.info = &mode_info; mode.fb_base = base; display.mode = &mode;
++    services.locate_protocol = locate_protocol;
++    free(ST->tables); ST->nr_tables = 0; ST->tables = NULL;
++    ramfb_calls = 0;
++}
++static void firmware_table(efi_guid guid, const void *data)
++{
++    ST->tables = malloc(sizeof(*ST->tables));
++    if (ST->tables == NULL) abort();
++    ST->tables[0].guid = guid; ST->tables[0].table = (void *)data;
++    ST->nr_tables = 1;
++}
++static void acpi_header(uint8_t *p, int version2)
++{
++    memset(p, 0, 36); memcpy(p, "RSD PTR ", 8); memcpy(p + 9, "BOCHS ", 6);
++    if (version2) { p[15] = 2; p[20] = 36; }
++    unsigned sum = 0;
++    for (unsigned i = 0; i < 20; i++) sum += p[i];
++    p[8] = (uint8_t)(0u - sum);
++    if (version2) {
++        sum = 0;
++        for (unsigned i = 0; i < 36; i++) sum += p[i];
++        p[32] = (uint8_t)(0u - sum);
++    }
++}
++
++int main(int argc, char **argv)
++{
++    const efi_guid fdt_guid = {0xb1b621d5,0xf19c,0x41a5,{0x83,0x0b,0xd9,0x15,0x2c,0x69,0xaa,0xe0}};
++    const efi_guid acpi2_guid = {0x8868e871,0xe4f1,0x11d3,{0xbc,0x22,0x00,0x80,0xc7,0x3c,0x88,0x81}};
++    const efi_guid acpi1_guid = {0xeb9d2d30,0x2d88,0x11d3,{0x9a,0x16,0x00,0x90,0x27,0x3f,0xc1,0x4d}};
++    CHECK(firmware_fdt_is_qemu(qemu_fdt, sizeof(qemu_fdt)));
++    CHECK(firmware_fdt_is_qemu(qemu_list_fdt, sizeof(qemu_list_fdt)));
++    CHECK(!firmware_fdt_is_qemu(phone_fdt, sizeof(phone_fdt)));
++    CHECK(!firmware_fdt_is_qemu(child_fdt, sizeof(child_fdt)));
++    CHECK(!firmware_fdt_is_qemu(unterminated_fdt, sizeof(unterminated_fdt)));
++    for (size_t n = 0; n < sizeof(qemu_fdt); n++) CHECK(!firmware_fdt_is_qemu(qemu_fdt, n));
++    uint8_t bad[sizeof(qemu_fdt)];
++    const unsigned bad_words[] = {0, 8, 12, 32, 36};
++    for (unsigned i = 0; i < sizeof(bad_words) / sizeof(bad_words[0]); i++) {
++        memcpy(bad, qemu_fdt, sizeof(bad)); memset(bad + bad_words[i], 0xff, 4);
++        CHECK(!firmware_fdt_is_qemu(bad, sizeof(bad)));
++    }
++    memcpy(bad, qemu_fdt, sizeof(bad)); memset(bad + 68, 0xff, 4); /* root property's length */
++    CHECK(!firmware_fdt_is_qemu(bad, sizeof(bad)));
++    /* Declared structure truncation, rather than a short caller buffer. */
++    memcpy(bad, qemu_fdt, sizeof(bad));
++    uint32_t tree_size = firmware_be32(bad + 36) - 8;
++    bad[36] = (uint8_t)(tree_size >> 24); bad[37] = (uint8_t)(tree_size >> 16);
++    bad[38] = (uint8_t)(tree_size >> 8); bad[39] = (uint8_t)tree_size;
++    CHECK(!firmware_fdt_is_qemu(bad, sizeof(bad)));
++    memcpy(bad, qemu_fdt, sizeof(bad)); bad[23] = 16;
++    CHECK(!firmware_fdt_is_qemu(bad, sizeof(bad)));
++    memcpy(bad, qemu_fdt, sizeof(bad)); bad[19] = 56;
++    CHECK(!firmware_fdt_is_qemu(bad, sizeof(bad)));
++    memcpy(bad, qemu_fdt, sizeof(bad)); bad[15] = 56;
++    CHECK(!firmware_fdt_is_qemu(bad, sizeof(bad)));
++    reset_display(0xb8000000);
++    CHECK(select_platform() == EFI_UNSUPPORTED && PLAT == NULL && ramfb_calls == 0);
++    reset_display(0xb8000000); gop_error = 1;
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++    reset_display(0xb8000000); display.mode = NULL;
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++    reset_display(0xb8000000); mode.info = NULL;
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++    reset_display(0);
++    CHECK(select_platform() == EFI_UNSUPPORTED && PLAT == NULL && ramfb_calls == 0);
++    reset_display(0xe1000000);
++    CHECK(select_platform() == 0 && PLAT == &platform_redwood && ramfb_calls == 0);
++    reset_display(0xb8000000); firmware_table(fdt_guid, phone_fdt);
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++    reset_display(0x90000000); firmware_table(fdt_guid, qemu_fdt);
++    CHECK(select_platform() == 0 && PLAT == &platform_qemu_virt && ramfb_calls == 1);
++    reset_display(0); firmware_table(fdt_guid, qemu_fdt);
++    CHECK(select_platform() == 0 && PLAT == &platform_qemu_virt && ramfb_calls == 0);
++    reset_display(0x90000000);
++    ST->tables = calloc(2, sizeof(*ST->tables));
++    if (ST->tables == NULL) abort();
++    ST->nr_tables = 2;
++    ST->tables[0].table = (void *)phone_fdt;
++    ST->tables[1].guid = fdt_guid; ST->tables[1].table = (void *)qemu_fdt;
++    CHECK(select_platform() == 0 && ramfb_calls == 1);
++    uint8_t acpi[36]; acpi_header(acpi, 1);
++    reset_display(0x90000000); firmware_table(acpi2_guid, acpi);
++    CHECK(select_platform() == 0 && ramfb_calls == 1);
++    acpi[32]++;
++    reset_display(0x90000000); firmware_table(acpi2_guid, acpi);
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++    acpi_header(acpi, 1);
++    CHECK(!firmware_acpi_is_qemu(acpi, 20));
++    acpi[20] = 20;
++    CHECK(!firmware_acpi_is_qemu(acpi, sizeof(acpi)));
++    acpi_header(acpi, 1); acpi[21] = 0xff;
++    CHECK(!firmware_acpi_is_qemu(acpi, sizeof(acpi)));
++    acpi_header(acpi, 0);
++    reset_display(0); firmware_table(acpi1_guid, acpi);
++    CHECK(select_platform() == 0 && ramfb_calls == 0);
++    acpi[8]++;
++    reset_display(0x90000000); firmware_table(acpi1_guid, acpi);
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++    acpi_header(acpi, 1); acpi[8]++;
++    reset_display(0x90000000); firmware_table(acpi2_guid, acpi);
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++    acpi_header(acpi, 1); acpi[9] = 'X';
++    reset_display(0x90000000); firmware_table(acpi2_guid, acpi);
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++    reset_display(0x90000000); firmware_table(fdt_guid, NULL);
++    CHECK(select_platform() == EFI_UNSUPPORTED && ramfb_calls == 0);
++
++    emit_gic(&platform_redwood);
++    CHECK(emitted_reg[3] == 0x100000 && emitted_stride == 0x20000);
++    emit_gic(&platform_qemu_virt);
++    CHECK(emitted_reg[3] == 0x100000 && emitted_stride == 0x20000);
++    struct platform thor = platform_redwood;
++    thor.gic_dist = 0x17100000; thor.gic_redist = 0x17180000;
++    thor.gic_redist_size = 0x200000; thor.gic_redist_stride = 0x40000;
++    emit_gic(&thor);
++    CHECK(emitted_reg[0] + thor.io_base == 0x17100000);
++    CHECK(emitted_reg[2] + thor.io_base == 0x17180000);
++    CHECK(emitted_reg[3] == 0x200000 && emitted_stride == 0x40000);
++    CHECK(gic_region_valid(0x400000, 0x16d00000, 0x10000));
++    CHECK(gic_region_valid(0x400000, 0x16d80000, 0x200000));
++    CHECK(!gic_region_valid(UINT64_MAX, 1, 0x10000));
++    CHECK(!gic_region_valid(0, UINT64_MAX - 0xffff, 0x10000));
++    CHECK(!gic_region_valid(0, 0x17100001, 0x10000));
++    CHECK(!gic_region_valid(0, 0x17100000, 1));
++    CHECK(!gic_region_valid(0, 0x17100000, 0x10001));
++    CHECK(gic_redist_layout_valid(0x100000, 0x20000));
++    CHECK(gic_redist_layout_valid(0x200000, 0x40000));
++    CHECK(!gic_redist_layout_valid(0, 0x20000));
++    CHECK(!gic_redist_layout_valid(0x100000, 0));
++    CHECK(!gic_redist_layout_valid(0x100000, 0x10000));
++    CHECK(!gic_redist_layout_valid(0x100000, 0x21000));
++    CHECK(!gic_redist_layout_valid(0x20000, 0x40000));
++    property_present = 0;
++    CHECK(gic_redist_stride_from_dt(NULL, 0x100000) == 0x20000);
++    property_present = 1; property_size = 8; property_value = emitted_stride;
++    CHECK(gic_redist_stride_from_dt(NULL, emitted_reg[3]) == 0x40000);
++    property_size = 4; CHECK(stride_panics(0x200000));
++    property_size = 8; property_value = 0; CHECK(stride_panics(0x200000));
++    property_value = 0x40000; CHECK(stride_panics(0x20000));
++
++    gicr_base = (uintptr_t)redist_ram;
++    for (unsigned pass = 0; pass < 2; pass++) {
++        gicr_stride = pass ? 0x40000 : 0x20000;
++        gicr_size = 8 * gicr_stride;
++        memset(redist_ram, 0, sizeof(redist_ram));
++        for (unsigned cpu = 0; cpu < 8; cpu++) {
++            uint64_t typer = ((uint64_t)cpu << 8) << 32;
++            if (cpu == 7) typer |= GICR_TYPER_LAST;
++            *(uint64_t *)(gicr_base + cpu * gicr_stride + GICR_TYPER) = typer;
++        }
++        for (unsigned cpu = 0; cpu < 8; cpu++) {
++            fake_mpidr = (uint64_t)cpu << 8;
++            CHECK(gic_find_redistributor() == gicr_base + cpu * gicr_stride);
++        }
++        fake_mpidr = 0x800; CHECK(scan_panics());
++    }
++    /* A 256 KiB stride must not inspect the intervening VLPI/padding slot. */
++    *(uint64_t *)(gicr_base + 0x20000 + GICR_TYPER) = (uint64_t)0x100 << 32;
++    fake_mpidr = 0x100;
++    CHECK(gic_find_redistributor() == gicr_base + 0x40000);
++    gicr_size = 0x20000; CHECK(scan_panics());
++    gicr_size = 0x200000;
++    *(uint64_t *)(gicr_base + GICR_TYPER) |= GICR_TYPER_LAST;
++    CHECK(scan_panics());
++
++    if (argc > 1) {
++        FILE *file = fopen(argv[1], "rb"); CHECK(file != NULL);
++        CHECK(fseek(file, 0, SEEK_END) == 0);
++        long length = ftell(file); CHECK(length >= 40 && length <= 0x1000000);
++        rewind(file);
++        uint8_t *blob = malloc((size_t)length); CHECK(blob != NULL);
++        CHECK(fread(blob, 1, (size_t)length, file) == (size_t)length); fclose(file);
++        CHECK(!firmware_fdt_is_qemu(blob, (size_t)length)); free(blob);
++        puts("Real thor DTB correctly rejected as QEMU (local file only).");
++    }
++    free(ST->tables);
++    printf("platform/GIC host checks: %u passed; no device access\n", checks);
++    return 0;
++}
+diff --git a/tools/test-loader-checkpoint-log.py b/tools/test-loader-checkpoint-log.py
+new file mode 100644
+index 0000000..f1f8057
+--- /dev/null
++++ b/tools/test-loader-checkpoint-log.py
+@@ -0,0 +1,126 @@
++#!/usr/bin/env python3
++"""Host-test actual checkpoint/message-buffer code; no phone or MMIO access."""
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++HEADER = r'''
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include "thor_boot.h"
++struct msgbuf { int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc; };
++static struct msgbuf *msgbufp;
++static uint64_t loader_stub_slot[4];
++static bool loader_return_entered;
++static char collected[4096];
++static size_t length;
++static int linearized, jumps;
++static void loader_log_putc(char c) {
++    assert(linearized && length + 1 < sizeof(collected));
++    collected[length++] = c;
++}
++static void loader_log_linearize(void) { linearized++; }
++static void loader_jump(uint64_t reason, uint64_t code) {
++    assert(reason == 2 && code == loader_stub_slot[2]);
++    jumps++;
++}
++'''
++TEST = r'''
++static struct msgbuf mb;
++static char ring[256];
++static void reset(void) {
++    memset(collected, 0, sizeof(collected));
++    memset(ring, 0, sizeof(ring));
++    length = linearized = jumps = 0;
++    loader_return_entered = false;
++    loader_stub_slot[1] = 0xAC001000;
++    loader_stub_slot[2] = 56;
++    mb = (struct msgbuf){.msg_size = sizeof(ring), .msg_bufc = ring};
++    msgbufp = &mb;
++}
++static bool accepted(void) {
++    return thor_ufs_log_valid((const unsigned char *)collected, THOR_KERNEL_BASE, length);
++}
++int main(void) {
++    (void)loader_log_append_msgbuf; (void)loader_log_linearize;
++    /* The console has emitted nothing: the marker exists only in the BSD message buffer. */
++    reset();
++    memcpy(ring, THOR_UFS_MARKER, sizeof(THOR_UFS_MARKER) - 1);
++    mb.msg_bufx = sizeof(THOR_UFS_MARKER) - 1;
++    loader_checkpoint(56);
++    assert(jumps == 1 && accepted());
++    puts("checkpoint: message-buffer-only marker survives");
++
++    for (uint64_t n = 52; n < 56; n++) {
++        reset(); loader_stub_slot[2] = n;
++        const char *text = n == 54 ? "apfs: volume 0 thor: 1 files, 2 directories\n" : THOR_UFS_MARKER;
++        strcpy(ring, text); mb.msg_bufx = (int)strlen(text);
++        loader_checkpoint(n);
++        assert(jumps == 1);
++        assert(n == 54 ? thor_apfs_log_valid((const unsigned char *)collected, THOR_KERNEL_BASE, length) : accepted());
++    }
++
++    /* A wrapped buffer must be read oldest first, including a marker across its end. */
++    reset();
++    memset(ring, ' ', sizeof(ring));
++    size_t at = sizeof(ring) - 5;
++    for (size_t i = 0; i < sizeof(THOR_UFS_MARKER) - 1; i++) {
++        ring[at] = THOR_UFS_MARKER[i]; at = (at + 1) % sizeof(ring);
++    }
++    mb.msg_bufx = (int)at;
++    loader_checkpoint(56);
++    assert(jumps == 1 && accepted());
++
++    reset(); strcpy(ring, "THOR UFS: map failed\n"); mb.msg_bufx = (int)strlen(ring);
++    loader_checkpoint(56); assert(jumps == 1 && !accepted());
++    reset(); strcpy(ring, THOR_UFS_MARKER "panic(cpu"); mb.msg_bufx = (int)strlen(ring);
++    loader_checkpoint(56); assert(jumps == 1 && !accepted());
++
++    reset(); loader_checkpoint(54);
++    assert(!jumps && !linearized && !length);
++    reset(); loader_stub_slot[2] = 10; msgbufp = (void *)1; loader_checkpoint(10);
++    assert(jumps == 1 && !linearized && !length); /* do not inspect early BSD state */
++    reset(); loader_return_entered = true; loader_checkpoint(56);
++    assert(!jumps && !linearized && !length);
++    reset(); loader_stub_slot[1] = 0; loader_checkpoint(56);
++    assert(!jumps && !linearized && !length);
++
++    for (int bad = 0; bad < 5; bad++) {
++        reset();
++        if (bad == 0) msgbufp = NULL;
++        if (bad == 1) mb.msg_bufc = NULL;
++        if (bad == 2) mb.msg_size = 0;
++        if (bad == 3) mb.msg_bufx = -1;
++        if (bad == 4) mb.msg_bufx = mb.msg_size + 1;
++        loader_checkpoint(56);
++        assert(jumps == 1 && !length && !accepted());
++    }
++    puts("17 checkpoint log cases passed: marker, wrap, failures, early/null state, no match/stub, reentry");
++    return 0;
++}
++'''
++
++
++def main():
++    source = (ROOT / "xnu/files/osfmk/arm64/loader_return.c").read_text()
++    names = ("loader_log_puts", "loader_log_append_msgbuf", "loader_checkpoint")
++    functions = []
++    for name in names:
++        match = re.search(r"(?:static )?void\n" + name + r"\([^)]*\)\n\{.*?\n\}", source, re.S)
++        assert match, name
++        functions.append(match.group())
++    with tempfile.TemporaryDirectory(prefix="thor-checkpoint-log-") as temp:
++        c, exe = Path(temp) / "test.c", Path(temp) / "test"
++        c.write_bytes((HEADER + "\n".join(functions) + TEST).encode())
++        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1",
++                        "-I", str(ROOT / "xnuloader"), str(c), "-o", str(exe)], check=True)
++        subprocess.run([str(exe)], check=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/test-loader-early-return.py b/tools/test-loader-early-return.py
+new file mode 100644
+index 0000000..69f9482
+--- /dev/null
++++ b/tools/test-loader-early-return.py
+@@ -0,0 +1,77 @@
++#!/usr/bin/env python3
++"""Compile the production loader_jump preconditions with fake platform state.
++
++No assembly/MMIO/phone access. Tests that an early return does not parse missing
++PE boot arguments while preserving late bootcpu handling and address guards.
++"""
++from pathlib import Path
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++HEADER = r'''
++#include <assert.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++#define ARM_PGSHIFT 12
++#define GENERIC_GIC_V3_IRQ 1
++#define CNTV_CTL_EL0_IMASKED 2
++static uint64_t loader_stub_slot[4], fake_tcr;
++static int loader_return_entered, parse_calls, parse_found, quiesces, shutdowns, timer_masks;
++static struct { void *bootArgs; } PE_state;
++#define __builtin_arm_rsr64(name) fake_tcr
++#define __builtin_arm_wsr64(name,value) do { assert((value)==2); timer_masks++; } while(0)
++static void gic_v3_irq_quiesce(void) { quiesces++; }
++static void gic_v3_irq_cpu_shutdown(void) { shutdowns++; }
++static int PE_parse_boot_argn(const char *name, void *out, size_t size) {
++    assert(PE_state.bootArgs != NULL && name[0]=='b' && out && size==4);
++    parse_calls++; return parse_found;
++}
++'''
++TEST = r'''
++static void reset(void) {
++    loader_stub_slot[1]=0xAA100000;
++    fake_tcr=32;
++    loader_return_entered=parse_calls=parse_found=quiesces=shutdowns=timer_masks=0;
++    PE_state.bootArgs=NULL;
++}
++int main(void) {
++    reset(); loader_jump(2,10);
++    assert(loader_return_entered && quiesces==1 && parse_calls==0 && shutdowns==0);
++    reset(); PE_state.bootArgs=(void *)1; loader_jump(2,10);
++    assert(parse_calls==1 && shutdowns==0 && timer_masks==0);
++    reset(); PE_state.bootArgs=(void *)1; parse_found=1; loader_jump(2,11);
++    assert(parse_calls==1 && shutdowns==1 && timer_masks==1);
++    reset(); loader_stub_slot[1]=0; loader_jump(2,10);
++    assert(!loader_return_entered && !quiesces && !parse_calls);
++    reset(); loader_return_entered=1; loader_jump(2,10);
++    assert(!quiesces && !parse_calls);
++    reset(); fake_tcr=24; loader_jump(2,10); assert(!loader_return_entered);
++    reset(); fake_tcr=34; loader_jump(2,10); assert(!loader_return_entered);
++    reset(); fake_tcr=32 | (1ULL<<14); loader_jump(2,10); assert(!loader_return_entered);
++    reset(); fake_tcr=32 | (2ULL<<14); loader_jump(2,10); assert(!loader_return_entered);
++    reset(); loader_stub_slot[1]=1ULL<<32; loader_jump(2,10); assert(!loader_return_entered);
++    return 0;
++}
++'''
++
++
++def main():
++    source = (ROOT / 'xnu/files/osfmk/arm64/loader_return.c').read_text()
++    start = source.index('static void\nloader_jump(')
++    end = source.index('\n\tloader_l1[', start)
++    prefix = source[start:end]
++    prefix = prefix.replace('{\n#if ARM_PGSHIFT == 12', '{\n\t(void)reason; (void)code;\n#if ARM_PGSHIFT == 12', 1)
++    with tempfile.TemporaryDirectory(prefix='thor-early-return-') as name:
++        root = Path(name)
++        c = root / 'test.c'
++        c.write_bytes((HEADER + prefix + '\n#endif\n}\n' + TEST).encode())
++        exe = root / 'test'
++        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', str(c), '-o', str(exe)], check=True)
++        subprocess.run([str(exe)], check=True)
++    print('Production early-return checks passed: missing/present PE state, bootcpu, reentry, TCR/address guards')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/test-thor-loader.py b/tools/test-thor-loader.py
+new file mode 100644
+index 0000000..f1508ad
+--- /dev/null
++++ b/tools/test-thor-loader.py
+@@ -0,0 +1,159 @@
++#!/usr/bin/env python3
++"""Host-compile actual thor handoff/payload guards; never accesses a device."""
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++TEST = r'''
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "thor_boot.h"
++int main(int argc, char **argv) {
++    assert(argc == 2);
++    FILE *f = fopen(argv[1], "rb"); assert(f);
++    assert(fseek(f, 0, SEEK_END) == 0);
++    long length = ftell(f); assert(length > 32);
++    rewind(f);
++    unsigned char *data = malloc((size_t)length); assert(data);
++    assert(fread(data, 1, (size_t)length, f) == (size_t)length);
++    fclose(f);
++    assert(thor_payload_valid(data, (unsigned long long)length));
++    assert(!thor_payload_valid(NULL, (unsigned long long)length));
++    const unsigned long long lengths[] = {0, 7, 31, (unsigned long long)length - 1,
++        (unsigned long long)length - 24, THOR_PAYLOAD_CAPACITY};
++    for (unsigned i = 0; i < sizeof(lengths)/sizeof(lengths[0]); i++)
++        assert(!thor_payload_valid(data, lengths[i]));
++    // Header, unterminated/unknown name, reserved word, excessive size, wrong Mach-O CPU.
++    const unsigned positions[] = {0, 4, 8, 23, 24, 28, 32, 36};
++    for (unsigned i = 0; i < sizeof(positions)/sizeof(positions[0]); i++) {
++        unsigned at = positions[i]; unsigned char saved = data[at];
++        data[at] ^= 0xff;
++        assert(!thor_payload_valid(data, (unsigned long long)length));
++        data[at] = saved;
++    }
++    unsigned long long second = 8 + 24 + ((thor_u32(data + 24) + 15ULL) & ~15ULL);
++    unsigned long long third = second + 24 + ((thor_u32(data + second + 16) + 15ULL) & ~15ULL);
++    unsigned long long fourth = third + 24 + ((thor_u32(data + third + 16) + 15ULL) & ~15ULL);
++    assert(thor_name(data + second, "ramdisk") && thor_name(data + third, "cmdline") &&
++           thor_name(data + fourth, "checkpoint"));
++    // A Mach-O root is checked on magic/cputype/filetype; an APFS root on its NXSB magic only.
++    int apfs = thor_u32(data + second + 24 + 32) == 0x4253584e;   // NXSB at offset 32 of the image
++    unsigned long long mutations[8];
++    int nmut = 0;
++    // An APFS entry's size must stay 4 KiB-aligned, so it is a checked field; a Mach-O's is not
++    // (the loader bounds it, and the build hashes the payload), so only its header is mutated.
++    mutations[nmut++] = apfs ? second + 16 : second + 24;
++    if (apfs) {
++        mutations[nmut++] = second + 56;
++    } else {
++        mutations[nmut++] = second + 28;
++        mutations[nmut++] = second + 36;
++    }
++    mutations[nmut++] = third + 24 + sizeof(THOR_BOOT_COMMAND) - 1;
++    mutations[nmut++] = fourth + 24;
++    for (int i = 0; i < nmut; i++) {
++        unsigned long long at = mutations[i]; unsigned char saved = data[at];
++        data[at] ^= 0xff;
++        assert(!thor_payload_valid(data, (unsigned long long)length));
++        data[at] = saved;
++    }
++    unsigned char name[16]; memcpy(name, data + fourth, 16);
++    memcpy(data + fourth, data + third, 16); // Duplicate command, missing checkpoint.
++    assert(!thor_payload_valid(data, (unsigned long long)length));
++    memcpy(data + fourth, name, 16);
++    assert(thor_payload_valid(data, (unsigned long long)length));
++    const unsigned char log[] = THOR_USER_MARKER THOR_USER_ALIVE_MARKER THOR_USER_LONG_MARKER "\n--- loader_return_after expired ---\n";
++    assert(thor_user_log_valid(log, THOR_KERNEL_BASE, sizeof(log) - 1));
++    assert(!thor_user_log_valid(NULL, THOR_KERNEL_BASE, sizeof(log) - 1));
++    assert(!thor_user_log_valid(log, THOR_KERNEL_BASE - 1, sizeof(log) - 1));
++    assert(!thor_user_log_valid(log, THOR_KERNEL_BASE + THOR_KERNEL_SIZE - 1, sizeof(log) - 1));
++    assert(!thor_user_log_valid(log, 0x1000, sizeof(log) - 1));
++    assert(!thor_user_log_valid(log, ~0ULL, sizeof(log) - 1));
++    assert(!thor_user_log_valid(log, THOR_KERNEL_BASE, 0));
++    assert(!thor_user_log_valid(log, THOR_KERNEL_BASE, 0x180001));
++    assert(!thor_user_log_valid(log, THOR_KERNEL_BASE, sizeof(THOR_USER_MARKER) - 1));
++    assert(!thor_user_log_valid(log + 1, THOR_KERNEL_BASE, sizeof(log) - 2));
++    /* Out of order: a log that merely carries the strings somewhere must be refused. */
++    const unsigned char reordered[] = THOR_USER_ALIVE_MARKER THOR_USER_MARKER THOR_USER_LONG_MARKER "\n--- loader_return_after expired ---\n";
++    assert(!thor_user_log_valid(reordered, THOR_KERNEL_BASE, sizeof(reordered) - 1));
++    const unsigned char late_timer[] = "\n--- loader_return_after expired ---\n" THOR_USER_MARKER THOR_USER_ALIVE_MARKER THOR_USER_LONG_MARKER;
++    assert(!thor_user_log_valid(late_timer, THOR_KERNEL_BASE, sizeof(late_timer) - 1));
++    const unsigned char panic_log[] = THOR_USER_MARKER THOR_USER_ALIVE_MARKER THOR_USER_LONG_MARKER "\n--- loader_return_after expired ---\npanic(cpu";
++    assert(!thor_user_log_valid(panic_log, THOR_KERNEL_BASE, sizeof(panic_log) - 1));
++    const unsigned char panic_buffer[] = THOR_USER_MARKER THOR_USER_ALIVE_MARKER THOR_USER_LONG_MARKER "\n--- loader_return_after expired ---\n--- panic buffer ---";
++    assert(!thor_user_log_valid(panic_buffer, THOR_KERNEL_BASE, sizeof(panic_buffer) - 1));
++    const unsigned char ufs_log[] = THOR_UFS_MARKER;
++    assert(thor_ufs_log_valid(ufs_log, THOR_KERNEL_BASE, sizeof(ufs_log) - 1));
++    assert(!thor_ufs_log_valid(NULL, THOR_KERNEL_BASE, sizeof(ufs_log) - 1));
++    assert(!thor_ufs_log_valid(ufs_log, THOR_KERNEL_BASE - 1, sizeof(ufs_log) - 1));
++    assert(!thor_ufs_log_valid(ufs_log, THOR_KERNEL_BASE + THOR_KERNEL_SIZE - 1, sizeof(ufs_log) - 1));
++    assert(!thor_ufs_log_valid(ufs_log, ~0ULL, sizeof(ufs_log) - 1));
++    assert(!thor_ufs_log_valid(ufs_log, THOR_KERNEL_BASE, 0));
++    assert(!thor_ufs_log_valid(ufs_log, THOR_KERNEL_BASE, 0x180001));
++    const unsigned char phy_only[] = "THOR UFS: phy hibern8 confirmed stopped no-dma\n";
++    assert(!thor_ufs_log_valid(phy_only, THOR_KERNEL_BASE, sizeof(phy_only) - 1));
++    const unsigned char hce_only[] = "THOR UFS: hce reenabled stopped no-uic\n";
++    assert(!thor_ufs_log_valid(hce_only, THOR_KERNEL_BASE, sizeof(hce_only) - 1));
++    const unsigned char link_only[] = "THOR UFS: link restarted stopped no-dma\n";
++    assert(!thor_ufs_log_valid(link_only, THOR_KERNEL_BASE, sizeof(link_only) - 1));
++    const unsigned char stop_only[] = "THOR UFS: stopped reset-state no-submission\n";
++    assert(!thor_ufs_log_valid(stop_only, THOR_KERNEL_BASE, sizeof(stop_only) - 1));
++    const unsigned char command_only[] = "THOR UFS: old-read-command stable read-only\n";
++    assert(!thor_ufs_log_valid(command_only, THOR_KERNEL_BASE, sizeof(command_only) - 1));
++    const unsigned char snapshot_only[] = "THOR UFS: old-utrd32 stable read-only\n";
++    assert(!thor_ufs_log_valid(snapshot_only, THOR_KERNEL_BASE, sizeof(snapshot_only) - 1));
++    const unsigned char generic_cap[] = "THOR UFS: cap=1587031f\n";
++    assert(!thor_ufs_log_valid(generic_cap, THOR_KERNEL_BASE, sizeof(generic_cap) - 1));
++    const unsigned char rejected[] = "THOR UFS: old-utrd32 rejected before mapping\n";
++    assert(!thor_ufs_log_valid(rejected, THOR_KERNEL_BASE, sizeof(rejected) - 1));
++    const unsigned char changed[] = "THOR UFS: old-utrd32 changed during snapshot\n";
++    assert(!thor_ufs_log_valid(changed, THOR_KERNEL_BASE, sizeof(changed) - 1));
++    const unsigned char map_failed[] = "THOR UFS: map failed\n";
++    assert(!thor_ufs_log_valid(map_failed, THOR_KERNEL_BASE, sizeof(map_failed) - 1));
++    const unsigned char ufs_panic[] = THOR_UFS_MARKER "\npanic(cpu";
++    assert(!thor_ufs_log_valid(ufs_panic, THOR_KERNEL_BASE, sizeof(ufs_panic) - 1));
++    const unsigned char ufs_buffer[] = THOR_UFS_MARKER "\n--- panic buffer ---";
++    assert(!thor_ufs_log_valid(ufs_buffer, THOR_KERNEL_BASE, sizeof(ufs_buffer) - 1));
++    assert(!thor_ufs_log_valid(ufs_log, THOR_KERNEL_BASE, sizeof(THOR_UFS_MARKER) - 2));
++    struct thor_boot_context good = {
++        .magic=THOR_BOOT_MAGIC, .version=1, .bytes=sizeof(good),
++        .payload_base=THOR_PAYLOAD_BASE, .payload_size=(unsigned long long)length,
++        .payload_capacity=THOR_PAYLOAD_CAPACITY, .kernel_base=THOR_KERNEL_BASE,
++        .kernel_size=THOR_KERNEL_SIZE, .checkpoint=THOR_BRINGUP_CHECKPOINT
++    };
++    assert(sizeof(good) == 96 && thor_context_valid(&good) && !thor_context_valid(NULL));
++    struct thor_boot_context bad = good;
++    bad.magic=0; assert(!thor_context_valid(&bad));
++    bad=good; bad.version=2; assert(!thor_context_valid(&bad));
++    bad=good; bad.bytes--; assert(!thor_context_valid(&bad));
++    bad=good; bad.payload_base=0xf0000000; assert(!thor_context_valid(&bad));
++    bad=good; bad.payload_size=THOR_PAYLOAD_CAPACITY; assert(!thor_context_valid(&bad));
++    bad=good; bad.payload_capacity++; assert(!thor_context_valid(&bad));
++    bad=good; bad.kernel_base++; assert(!thor_context_valid(&bad));
++    bad=good; bad.kernel_size++; assert(!thor_context_valid(&bad));
++    bad=good; bad.checkpoint++; assert(!thor_context_valid(&bad));
++    free(data);
++    puts("thor handoff/payload checks passed: bounds, ABI, fixed addresses, names, strings, checkpoint");
++    return 0;
++}
++'''
++
++
++def main():
++    payload = Path(sys.argv[1]).resolve()
++    with tempfile.TemporaryDirectory(prefix="thor-loader-test-") as temp:
++        tmp = Path(temp)
++        c = tmp / "test.c"
++        c.write_bytes(TEST.encode())
++        exe = tmp / "test"
++        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-I",
++                        str(ROOT / "xnuloader"), str(c), "-o", str(exe)], check=True)
++        subprocess.run([str(exe), str(payload)], check=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/test-thor-ufs-probe.py b/tools/test-thor-ufs-probe.py
+new file mode 100644
+index 0000000..67dadb3
+--- /dev/null
++++ b/tools/test-thor-ufs-probe.py
+@@ -0,0 +1,508 @@
++#!/usr/bin/env python3
++"""Host-run the actual BSD probe with fake mapping; never accesses a phone."""
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++HEADER = r'''
++#include <assert.h>
++#include <stdint.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <setjmp.h>
++#include <stdbool.h>
++typedef uint64_t vm_map_offset_t;
++typedef int vm_prot_t;
++#define VM_WIMG_DEFAULT 2
++#define VM_PROT_READ 1
++static jmp_buf checkpoint_exit;
++typedef uintptr_t vm_offset_t;
++typedef size_t vm_size_t;
++#define NSEC_PER_MSEC 1000000
++static int mode, maps, checkpoints[2], count;
++static uint32_t requested_hold, delayed;
++static char output[2048];
++static uint32_t registers[0x3000 / 4], smmu_registers[0x1000 / 4];
++static uint32_t gr1_registers[0x1000 / 4], cb_registers[0x1000 / 4];
++static unsigned enable_writes, uic_writes, link_delayed;
++static int PE_parse_boot_argn(const char *name, void *out, size_t n) {
++    assert(n == 4);
++    if (strcmp(name, "hold_ms") == 0) { *(uint32_t *)out = requested_hold; return 1; }
++    if (strcmp(name, "ufsprobe") != 0 || mode == 0) return 0;
++    *(uint32_t *)out = mode >= 146 ? 12 : mode >= 121 ? 11 : mode >= 111 ? 10 : mode >= 96 ? 9 : mode >= 88 ? 8 : mode >= 55 ? 7 : mode >= 22 ? 6 : mode >= 11 ? 5 : mode >= 5 ? 4 : mode == 4 ? 3 : mode == 2 ? 2 : 1;
++    return 1;
++}
++vm_offset_t ml_io_map(vm_offset_t address, vm_size_t size) {
++    maps++;
++    if (address == 0x15000000) {
++        assert(size == 0x1000 && mode >= 5);
++        return mode == 8 ? 0 : (uintptr_t)smmu_registers;
++    }
++    if (mode >= 11 && address == (mode == 21 ? 0x15010000 : 0x15001000)) {
++        assert(size == 0x1000);
++        return mode == 15 ? 0 : (uintptr_t)gr1_registers;
++    }
++    if (mode >= 11 && address == (mode == 18 ? 0x150ca000 : 0x15080000)) {
++        assert(size == 0x1000);
++        return mode == 14 ? 0 : (uintptr_t)cb_registers;
++    }
++    assert(address == 0x1d84000 && size == 0x3000);
++    /* Mode 2 must never dereference even a completely unreadable mapping. */
++    return mode == 3 ? 0 : mode == 2 ? 1 : (uintptr_t)registers;
++}
++static void fake_printf(const char *format, ...) {
++    va_list args; va_start(args, format);
++    size_t used = strlen(output);
++    vsnprintf(output + used, sizeof(output) - used, format, args); va_end(args);
++}
++static void loader_checkpoint(int checkpoint) {
++    assert(count < 2); checkpoints[count++] = checkpoint;
++    if (checkpoint == 56) longjmp(checkpoint_exit, 1);
++}
++static void delay_for_interval(uint32_t delay, int unit) {
++    assert(delay > 0 && delay <= 120000 && unit == NSEC_PER_MSEC);
++    if (mode < 88) assert(count == 0 && strstr(output, "snapshot complete") != NULL);
++    delayed += delay;
++    if ((mode == 110 || mode == 119 || mode == 144) && enable_writes && !uic_writes) registers[0x34 / 4] = 0;
++    if (mode >= 146 && uic_writes == 2) {
++        link_delayed += delay;
++        if ((mode == 157 && link_delayed >= 200) || (mode == 158 && link_delayed >= 4999) ||
++            (mode == 159 && link_delayed >= 5000)) registers[0x20 / 4] |= 0x400;
++    }
++}
++'''
++
++RAM_STUB = r'''
++static uint32_t oldram[0x4000 / 4], commandram[0x4000 / 4];
++static unsigned command_word, stop_writes;
++static const uint32_t stop_offsets[] = {0x80, 0x60, 0x34};
++static void fake_probe_write(vm_offset_t ufs, uint32_t off, uint32_t value) {
++    assert(mode >= 88 && ufs == (uintptr_t)registers);
++    if (mode >= 96) {
++        if (mode >= 111 && mode <= 120) assert((value == 0 && (off == 0x80 || off == 0x60 || off == 0x34)) ||
++                               (off == 0x34 && value == 1));
++        if (value == 0 && (off == 0x80 || off == 0x60 || off == 0x34)) {
++            assert(off == stop_offsets[stop_writes % 3]); stop_writes++;
++            if (((mode == 106 || mode == 118 || mode == 134 || mode == 161) && stop_writes == 1) ||
++                ((mode == 105 || mode == 117 || mode == 133 || mode == 160) && stop_writes == 6) ||
++                ((mode == 108 || mode == 139 || mode == 170) && stop_writes == 5)) return;
++            registers[off / 4] = 0;
++            if (off == 0x34) { registers[0x30 / 4] = 0; registers[0x20 / 4] = 0; }
++        } else if (off == 0x34 && value == 1) {
++            assert(stop_writes == 3 && !enable_writes++);
++            registers[off / 4] = mode == 97 || mode == 112 || mode == 135 ? 0 : 1;
++            registers[0x30 / 4] = mode == 98 || mode == 113 || mode == 136 ? 0 : 8;
++            if (mode == 103 || mode == 127 || mode == 150) registers[0x20 / 4] = 0x400;
++            if (mode == 104 || mode == 114) registers[0x60 / 4] = 1;
++            if (mode == 109 || mode == 115) registers[0x24 / 4] = 1;
++            if (mode == 116) registers[0x20 / 4] = 0x10000;
++            if (mode == 120) registers[0x78 / 4] = 1;
++        } else if (off == 0x20 && value == 0x400) {
++            assert(enable_writes == 1 && (uic_writes == 0 || (mode >= 146 && uic_writes == 1)));
++            if (mode != 103 && mode != 127 && mode != 150 && !(mode == 151 && uic_writes == 1))
++                registers[off / 4] &= ~value;
++        } else if (off == 0x94 || off == 0x98 || off == 0x9c) {
++            assert(value == (mode >= 121 && uic_writes == 0 && off == 0x94 ? 0x00410000u : 0) &&
++                   enable_writes == 1 && (uic_writes == 0 || (mode >= 146 && uic_writes == 1)));
++            registers[off / 4] = value;
++            if (off == 0x9c) {
++                if (mode == 128) registers[0x34 / 4] = 0;
++                if (mode == 129) registers[0x24 / 4] = 1;
++                if (mode == 130) registers[0x20 / 4] |= 0x10000;
++                if (mode == 131) registers[0x20 / 4] |= 0x400;
++                if (mode == 132) registers[0x30 / 4] = 0;
++                if (mode >= 146 && uic_writes == 1) {
++                    if (mode == 162) registers[0x34 / 4] = 0;
++                    if (mode == 163) registers[0x24 / 4] = 1;
++                    if (mode == 164) registers[0x20 / 4] |= 0x10000;
++                    if (mode == 165) registers[0x20 / 4] |= 0x400;
++                    if (mode == 166) registers[0x30 / 4] = 0;
++                    if (mode == 167) registers[0x60 / 4] = 1;
++                    if (mode == 168) registers[0x58 / 4] = 1;
++                }
++            }
++        } else {
++            assert(off == 0x90 && value == (mode >= 121 && uic_writes == 0 ? 0x01u : 0x16u) &&
++                   enable_writes == 1 && (uic_writes == 0 || (mode >= 146 && uic_writes == 1)));
++            uic_writes++;
++            registers[off / 4] = value;
++            if (mode >= 146) {
++                if (uic_writes == 1) {
++                    if (mode != 149) registers[0x20 / 4] |= 0x400;
++                    registers[0x9c / 4] = mode == 147 ? 8 : 1;
++                    if (mode == 148) registers[0x98 / 4] = 1;
++                    if (mode == 175) registers[0x30 / 4] = 0;
++                } else {
++                    if (mode != 156 && mode != 157 && mode != 158 && mode != 159) registers[0x20 / 4] |= 0x400;
++                    registers[0x30 / 4] = mode == 153 ? 8 : mode == 154 ? 0 : mode == 174 ? 1 : 9;
++                    if (mode == 152) registers[0x98 / 4] = 1;
++                    if (mode == 155) registers[0x20 / 4] |= 0x10000;
++                    if (mode == 169) registers[0x58 / 4] = 1;
++                    if (mode == 170) registers[0x60 / 4] = 1;
++                    if (mode == 171) registers[0x24 / 4] = 1;
++                    if (mode == 172) registers[0x34 / 4] = 0;
++                    if (mode == 173) registers[0x78 / 4] = 1;
++                }
++                return;
++            }
++            if (mode != 99 && mode != 126) registers[0x20 / 4] |= 0x400;
++            if (mode == 100 || mode == 125) registers[0x98 / 4] = 1;
++            registers[0x30 / 4] = mode >= 121 ? (mode == 137 ? 0 : mode == 140 ? 9 : 8) : mode == 101 ? 8 : 9;
++            if (mode >= 121) registers[0x9c / 4] = mode == 122 ? 0 : mode == 123 ? 8 : mode == 124 ? 0xffffffffu : 1;
++            if (mode == 102 || mode == 145) registers[0x20 / 4] |= 0x10000;
++            if (mode == 107 || mode == 138) registers[0x58 / 4] = 1;
++            if (mode == 108 || mode == 139) registers[0x60 / 4] = 1;
++            if (mode == 141) registers[0x24 / 4] = 1;
++            if (mode == 142) registers[0x34 / 4] = 0;
++            if (mode == 143) registers[0x78 / 4] = 1;
++        }
++        return;
++    }
++    assert(value == 0 && stop_writes < 3);
++    assert(off == stop_offsets[stop_writes++]);
++    if ((mode == 89 && off == 0x80) || (mode == 90 && off == 0x60) || (mode == 91 && off == 0x34)) return;
++    registers[off / 4] = mode == 95 && off == 0x34 ? 2 : 0;
++    if (mode == 94 && off == 0x80) registers[0x58 / 4] = 1;
++}
++static unsigned ram_maps, barriers, old_word;
++vm_offset_t io_map(vm_map_offset_t address, vm_size_t size, unsigned flags, vm_prot_t prot, bool unmappable) {
++    assert(mode >= 22 && size == 0x4000 && flags == VM_WIMG_DEFAULT && prot == VM_PROT_READ && !unmappable);
++    assert(address >= 0xf8000000 && address <= 0xffbfc000 && (address & 0x3fff) == 0);
++    ram_maps++;
++    return mode == 26 || (ram_maps == 2 && mode == 61) ? 0 :
++           ram_maps == 2 ? (uintptr_t)commandram : (uintptr_t)oldram;
++}
++void OSSynchronizeIO(void) {
++    barriers++;
++    if (barriers == 1 && mode == 50) smmu_registers[0x24 / 4] = 0x7000004b;
++    if (barriers == 3 && mode == 41) oldram[old_word] ^= 1;
++    if (barriers == 4 && mode == 40) registers[0x50 / 4] = 0xff12e000;
++    if (barriers == 4 && mode == 42) smmu_registers[0x804 / 4] = 0x800000e0;
++    if (barriers == 4 && mode == 47) gr1_registers[0] ^= 1;
++    if (barriers == 6 && mode == 72) commandram[command_word + 4] ^= 1;
++    if (barriers == 5 && mode == 73) oldram[old_word + 4] ^= 0x80;
++    if (barriers == 7 && mode == 74) registers[0x24 / 4] = 1;
++}
++'''
++TEST = r'''
++}
++#include "thor_boot.h"
++#define CTX_LOG_PA 0
++#define CHECKPOINT_SELFTEST 999
++static void set_result(const char *text, uint64_t a, uint64_t b) {
++    assert(strcmp(text, "bad-kernel-log") == 0 && a == 0 && b == 0);
++}
++static int returned_guard(int checkpoint, const char *klog, uint64_t klog_len) {
++    uint64_t loader_ctx[] = {(uintptr_t)klog};
++GUARD_BODY
++    return 1;
++}
++int main(int argc, char **argv) {
++    assert(returned_guard(56, (void *)THOR_KERNEL_BASE, 8));
++    assert(!returned_guard(56, (void *)1, 8));
++    assert(!returned_guard(56, NULL, 8));
++    assert(!returned_guard(56, (void *)THOR_KERNEL_BASE, 0x180001));
++    assert(returned_guard(1, NULL, 0));  /* early assembly checkpoints have no log */
++    assert(returned_guard(CHECKPOINT_SELFTEST, (void *)1, 8)); /* ignored below the guard */
++    assert(argc == 2 || argc == 3); mode = atoi(argv[1]);
++    requested_hold = argc == 3 ? (uint32_t)strtoul(argv[2], NULL, 10) : 0;
++    registers[0] = 0x11; registers[0x08 / 4] = 0x300;
++    registers[0x30 / 4] = 0x22; registers[0x34 / 4] = 1;
++    registers[0x20 / 4] = 0x33;
++    registers[0x54 / 4] = 2; registers[0x50 / 4] = 0x12340000;
++    registers[0x60 / 4] = 1; registers[0x58 / 4] = 0x10;
++    registers[0x24 / 4] = 0x44; registers[0x78 / 4] = 0x20;
++    smmu_registers[0x20 / 4] = (1u << 27) | 4;
++    smmu_registers[0x24 / 4] = 0x20000040;
++    smmu_registers[0x800 / 4] = 0xe0; /* invalid entry must not match */
++    smmu_registers[0x804 / 4] = 0x800000d0;
++    smmu_registers[0x808 / 4] = mode == 6 ? 0x800100e1 : mode == 7 ? 0x800000d0 : 0x800000e0;
++    smmu_registers[0xc08 / 4] = 0x10000;
++    if (mode == 9) {
++        smmu_registers[0] = 8; smmu_registers[0x20 / 4] |= 1u << 8;
++        smmu_registers[0x808 / 4] = 0xe0; /* EXIDS validity is in S2CR, not SMR */
++        smmu_registers[0xc08 / 4] |= 1u << 10;
++    }
++    if (mode == 10) smmu_registers[0x20 / 4] &= ~(1u << 27);
++    if (mode >= 11) {
++        smmu_registers[0x24 / 4] = mode == 13 ? 0x7000004b : mode == 20 ? 0x60000000 :
++                                           mode == 21 ? 0xa0000008 : 0x6000004b;
++        if (mode == 19) smmu_registers[0] = 1; /* global CLIENTPD: do not inspect a translation context */
++        smmu_registers[0xc08 / 4] = mode == 12 ? 75 : mode == 17 ? 0x10000 : mode == 18 ? 74 : 0;
++        if (mode == 16) smmu_registers[0x804 / 4] = 0x800000e0;
++        unsigned bank = mode == 18 ? 74 : 0;
++        gr1_registers[bank] = 0x10000; gr1_registers[0x800 / 4 + bank] = 1;
++        cb_registers[0] = 1; cb_registers[0x30 / 4] = 0x80000020;
++        cb_registers[0x10 / 4] = 3; cb_registers[0x20 / 4] = 0xff3fc000;
++        cb_registers[0x24 / 4] = 8;
++    }
++    if (mode >= 22) {
++        registers[0] = mode == 51 ? 0x1587031e : 0x1587031f;
++        registers[0x30 / 4] = mode == 33 ? 0x10e : 0x10f;
++        registers[0x34 / 4] = mode == 32 ? 0 : 1;
++        registers[0x20 / 4] = mode == 36 ? 0x10000 : 0x400;
++        registers[0x24 / 4] = mode == 35 ? 1 : 0;
++        registers[0x50 / 4] = mode == 23 ? 0xf7fff000 : mode == 24 ? 0xffc00000 :
++                            mode == 25 ? 0xff12f001 : mode == 43 ? 0xf8000000 :
++                            mode == 44 ? 0xffbffc00 : 0xff12f000;
++        registers[0x54 / 4] = mode == 45 ? 1 : 0;
++        registers[0x60 / 4] = mode == 34 ? 0 : 1;
++        registers[0x58 / 4] = mode == 30 ? 1 : 0;
++        registers[0x78 / 4] = mode == 31 ? 1 : 0;
++        smmu_registers[0x24 / 4] = 0x6000004b;
++        smmu_registers[0xc08 / 4] = 0;
++        smmu_registers[0] = mode == 37 ? 1 : 0;
++        if (mode == 38) smmu_registers[0x804 / 4] = 0x800000e0;
++        if (mode == 46) smmu_registers[0x808 / 4] = 0x800000d0;
++        if (mode == 49) smmu_registers[0x20 / 4] &= ~(1u << 27);
++        if (mode == 52) {
++            smmu_registers[0] |= 8; smmu_registers[0x20 / 4] |= 1u << 8;
++            smmu_registers[0xc08 / 4] = 1u << 10;
++        }
++        gr1_registers[0] = mode == 28 ? 0xf000 : 0x1f000;
++        gr1_registers[0x800 / 4] = mode == 29 ? 0 : 1;
++        cb_registers[0] = mode == 27 ? 0x0a9f00e1 : mode == 54 ? 0 : 0x0a9f00e0;
++        cb_registers[0x30 / 4] = 0; cb_registers[0x10 / 4] = 0x60;
++        cb_registers[0x20 / 4] = mode == 39 ? 1 : 0; cb_registers[0x24 / 4] = 0;
++        if (mode == 48) registers[0x08 / 4] = 0x200;
++        old_word = (registers[0x50 / 4] & 0x3fff) / 4;
++        for (unsigned i = 0; i < 8; i++) oldram[old_word + i] = mode == 53 ? 0 : 0xc0de0000 + i;
++    }
++    if (mode >= 55) {
++        uint32_t *w = oldram + old_word;
++        memset(w, 0, 32); w[0] = mode == 56 ? 0x05000000 : 0x15000000;
++        if (mode == 57) w[0] = 0x12000000;
++        if (mode == 84) w[0] = 0x25000000;
++        if (mode == 85) w[0] = 0x16000000;
++        if (mode == 87) w[0] = 0x14000000;
++        w[2] = mode == 83 ? 7 : 0;
++        w[4] = mode == 58 ? 0xff140001 : mode == 59 ? 0xf7fff000 :
++               mode == 76 ? 0xff12f080 : mode == 77 ? 0xffbfff80 : mode == 86 ? 0 : 0xff140000;
++        w[5] = mode == 60 ? 1 : 0;
++        command_word = (w[4] & 0x3fff) / 4;
++        uint8_t *u = (uint8_t *)((mode == 76 ? oldram : commandram) + command_word);
++        u[0] = mode == 64 ? 0x16 : 1; u[1] = mode == 63 ? 0x60 : mode == 78 ? 0 : 0x40;
++        u[2] = mode == 65 ? 0xc4 : 0; u[3] = mode == 79 ? 255 : 0;
++        u[4] = mode == 68 ? 1 : 0; u[8] = mode == 66 ? 1 : 0; u[11] = mode == 67 ? 1 : 0;
++        uint32_t expected = mode == 70 ? 0 : mode == 71 ? 4095 : mode == 80 ? 512 :
++                            mode == 81 ? 65536 : mode == 82 ? 131072 : 4096;
++        for (unsigned i = 0; i < 4; i++) u[12+i] = (uint8_t)(expected >> (24-8*i));
++        u[16] = mode == 62 ? 0x2a : mode == 75 ? 0x88 : 0x28;
++        if (mode == 75) u[29] = 1;
++        else u[24] = mode == 69 ? 0 : 1;
++    }
++    if (mode >= 88) {
++        registers[0x80 / 4] = 1;
++        if (mode == 92) registers[0x58 / 4] = 1;
++        if (mode == 93) registers[0x20 / 4] = 0x10000;
++    }
++    uint32_t saved_registers[0x3000 / 4], saved_smmu[0x1000 / 4];
++    uint32_t saved_gr1[0x1000 / 4], saved_cb[0x1000 / 4];
++    memcpy(saved_registers, registers, sizeof(registers));
++    memcpy(saved_smmu, smmu_registers, sizeof(smmu_registers));
++    memcpy(saved_gr1, gr1_registers, sizeof(gr1_registers));
++    memcpy(saved_cb, cb_registers, sizeof(cb_registers));
++    uint32_t saved_ram[0x4000 / 4], saved_command[0x4000 / 4];
++    memcpy(saved_ram, oldram, sizeof(oldram)); memcpy(saved_command, commandram, sizeof(commandram));
++    if (setjmp(checkpoint_exit) == 0) probe();
++    if (mode >= 146) {
++        assert(ram_maps == 0 && maps == 4);
++        assert((strstr(output, "THOR UFS: phy-checked link restarted stopped no-dma\n") != NULL) ==
++               (mode == 146 || mode == 157 || mode == 158));
++        assert(strstr(output, "THOR UFS: phy hibern8 confirmed stopped no-dma\n") == NULL);
++        assert(strstr(output, "THOR UFS: link restarted stopped no-dma\n") == NULL);
++        assert(uic_writes == (mode == 150 || mode == 161 ? 0u :
++            (mode >= 147 && mode <= 149) || mode == 151 || (mode >= 162 && mode <= 168) || mode == 175 ? 1u : 2u));
++        assert(stop_writes == (mode == 161 ? 1u : mode == 168 || mode == 169 || mode == 173 ? 3u : mode == 170 ? 5u : 6u));
++        assert(delayed == (mode == 161 ? 100u : mode == 149 || mode == 160 || mode == 170 ? 201u :
++            mode == 156 || mode == 159 ? 5101u : mode == 157 ? 301u : mode == 158 ? 5100u : 101u));
++        assert(memcmp(saved_smmu, smmu_registers, sizeof(smmu_registers)) == 0);
++        assert(memcmp(saved_gr1, gr1_registers, sizeof(gr1_registers)) == 0);
++        assert(memcmp(saved_cb, cb_registers, sizeof(cb_registers)) == 0);
++        assert(memcmp(saved_ram, oldram, sizeof(oldram)) == 0);
++        assert(memcmp(saved_command, commandram, sizeof(commandram)) == 0);
++        return 0;
++    }
++    if (mode >= 121) {
++        assert(ram_maps == 0 && maps == 4);
++        assert((strstr(output, "THOR UFS: phy hibern8 confirmed stopped no-dma\n") != NULL) == (mode == 121 || mode == 140));
++        assert(strstr(output, "THOR UFS: hce reenabled stopped no-uic\n") == NULL);
++        assert(strstr(output, "THOR UFS: link restarted stopped no-dma\n") == NULL);
++        assert(uic_writes == ((mode >= 121 && mode <= 126) || mode == 133 ||
++                             (mode >= 137 && mode <= 143) || mode == 145));
++        assert(stop_writes == (mode == 134 ? 1u : mode == 138 || mode == 143 ? 3u : mode == 139 ? 5u : 6u));
++        assert(delayed == (mode == 134 ? 100u : mode == 126 || mode == 133 || mode == 139 ? 201u : 101u));
++        assert(memcmp(saved_smmu, smmu_registers, sizeof(smmu_registers)) == 0);
++        assert(memcmp(saved_gr1, gr1_registers, sizeof(gr1_registers)) == 0);
++        assert(memcmp(saved_cb, cb_registers, sizeof(cb_registers)) == 0);
++        assert(memcmp(saved_ram, oldram, sizeof(oldram)) == 0);
++        assert(memcmp(saved_command, commandram, sizeof(commandram)) == 0);
++        return 0;
++    }
++    if (mode >= 111) {
++        assert(ram_maps == 0 && maps == 4 && uic_writes == 0);
++        assert((strstr(output, "THOR UFS: hce reenabled stopped no-uic\n") != NULL) == (mode == 111));
++        assert(strstr(output, "THOR UFS: link restarted stopped no-dma\n") == NULL);
++        assert(stop_writes == (mode == 118 ? 1u : mode == 120 ? 3u : 6u));
++        assert(delayed == (mode == 118 ? 100u :
++            mode == 112 || mode == 113 || mode == 117 || mode == 119 ? 101u : 1u));
++        assert(memcmp(saved_smmu, smmu_registers, sizeof(smmu_registers)) == 0);
++        assert(memcmp(saved_gr1, gr1_registers, sizeof(gr1_registers)) == 0);
++        assert(memcmp(saved_cb, cb_registers, sizeof(cb_registers)) == 0);
++        assert(memcmp(saved_ram, oldram, sizeof(oldram)) == 0);
++        assert(memcmp(saved_command, commandram, sizeof(commandram)) == 0);
++        return 0;
++    }
++    if (mode >= 96) {
++        assert(ram_maps == 0 && maps == 4);
++        assert((strstr(output, "THOR UFS: link restarted stopped no-dma\n") != NULL) == (mode == 96));
++        assert(uic_writes == (mode == 96 || (mode >= 99 && mode <= 102) || mode == 105 || mode == 107 || mode == 108));
++        assert(stop_writes == (mode == 106 ? 1u : mode == 107 ? 3u : mode == 108 ? 5u : 6u));
++        assert(memcmp(saved_smmu, smmu_registers, sizeof(smmu_registers)) == 0);
++        assert(memcmp(saved_gr1, gr1_registers, sizeof(gr1_registers)) == 0);
++        assert(memcmp(saved_cb, cb_registers, sizeof(cb_registers)) == 0);
++        assert(memcmp(saved_ram, oldram, sizeof(oldram)) == 0);
++        assert(memcmp(saved_command, commandram, sizeof(commandram)) == 0);
++        return 0;
++    }
++    if (mode >= 88) {
++        unsigned expected_writes = mode == 88 || mode == 91 || mode == 95 ? 3 : mode == 90 ? 2 :
++                                   mode == 89 || mode == 94 ? 1 : 0;
++        assert(stop_writes == expected_writes && ram_maps == 0 && maps == 4);
++        assert((strstr(output, "THOR UFS: stopped reset-state no-submission\n") != NULL) == (mode == 88));
++        assert(strstr(output, "THOR UFS: old-utrd32 stable read-only\n") == NULL);
++        assert(strstr(output, "THOR UFS: old-read-command stable read-only\n") == NULL);
++        assert(delayed == (mode >= 89 && mode <= 91 ? 100u : 0u));
++        for (unsigned i = 0; i < stop_writes; i++) {
++            uint32_t off = stop_offsets[i];
++            if ((mode == 89 && off == 0x80) || (mode == 90 && off == 0x60) || (mode == 91 && off == 0x34)) continue;
++            saved_registers[off / 4] = mode == 95 && off == 0x34 ? 2 : 0;
++        }
++        if (mode == 94) saved_registers[0x58 / 4] = 1;
++        assert(memcmp(saved_registers, registers, sizeof(registers)) == 0);
++        assert(memcmp(saved_smmu, smmu_registers, sizeof(smmu_registers)) == 0);
++        assert(memcmp(saved_gr1, gr1_registers, sizeof(gr1_registers)) == 0);
++        assert(memcmp(saved_cb, cb_registers, sizeof(cb_registers)) == 0);
++        assert(memcmp(saved_ram, oldram, sizeof(oldram)) == 0);
++        assert(memcmp(saved_command, commandram, sizeof(commandram)) == 0);
++        return 0;
++    }
++    /* Only these fake-device events may change the backing arrays. */
++    if (mode == 40) saved_registers[0x50 / 4] = 0xff12e000;
++    if (mode == 41) saved_ram[old_word] ^= 1;
++    if (mode == 42) saved_smmu[0x804 / 4] = 0x800000e0;
++    if (mode == 47) saved_gr1[0] ^= 1;
++    if (mode == 50) saved_smmu[0x24 / 4] = 0x7000004b;
++    if (mode == 72) saved_command[command_word + 4] ^= 1;
++    if (mode == 73) saved_ram[old_word + 4] ^= 0x80;
++    if (mode == 74) saved_registers[0x24 / 4] = 1;
++    assert(memcmp(saved_command, commandram, sizeof(commandram)) == 0);
++    assert(memcmp(saved_ram, oldram, sizeof(oldram)) == 0);
++    assert(memcmp(saved_registers, registers, sizeof(registers)) == 0);
++    assert(memcmp(saved_smmu, smmu_registers, sizeof(smmu_registers)) == 0);
++    assert(memcmp(saved_gr1, gr1_registers, sizeof(gr1_registers)) == 0);
++    assert(memcmp(saved_cb, cb_registers, sizeof(cb_registers)) == 0);
++    uint32_t want_hold = mode >= 4 && requested_hold <= 120000 ? requested_hold : 0;
++    assert(delayed == want_hold);
++    int extra_maps = mode == 11 || mode == 14 || mode == 18 || mode == 21 ? 2 : mode == 15 ? 1 : 0;
++    if (mode >= 22) extra_maps = mode == 37 || mode == 38 || mode == 46 || mode == 49 ? 0 : 2;
++    assert(maps == (mode >= 5 ? 2 : mode != 0) + extra_maps);
++    assert(count == 1 && checkpoints[0] == (mode == 0 ? 54 : 56));
++    if (mode >= 55) {
++        int success = mode == 55 || mode == 56 || mode == 75 || mode == 76 || mode == 77 ||
++                      mode == 79 || mode == 80 || mode == 81 || mode == 87;
++        int one_map = mode == 57 || mode == 58 || mode == 59 || mode == 60 || mode == 76 ||
++                      mode == 83 || mode == 84 || mode == 85 || mode == 86;
++        assert(ram_maps == (one_map ? 1u : 2u));
++        assert(strstr(output, "THOR UFS: old-utrd32 stable read-only\n") != NULL);
++        assert((strstr(output, "THOR UFS: old-read-command stable read-only\n") != NULL) == success);
++        return 0;
++    }
++    if (mode >= 22) {
++        int success = mode == 22 || mode == 43 || mode == 44 || mode == 53;
++        int mapped = success || mode == 26 || mode == 40 || mode == 41 || mode == 42 || mode == 47;
++        assert(ram_maps == (unsigned)mapped);
++        assert((strstr(output, "THOR UFS: old-utrd32 stable read-only\n") != NULL) == success);
++        assert(strstr(output, "THOR UFS: old-read-command stable read-only\n") == NULL);
++        assert((strstr(output, "THOR UFS: utrd=") != NULL) == success);
++        if (success && mode != 53) assert(strstr(output, "utrd=c0de0000 c0de0001") != NULL);
++        if (success && mode == 53) assert(strstr(output, "utrd=00000000 00000000") != NULL);
++        if (mode == 40 || mode == 41 || mode == 42 || mode == 47)
++            assert(strstr(output, "changed during snapshot") != NULL);
++        return 0;
++    }
++    const char *expected[] = {"", "THOR UFS: cap=11 ver=300 hcs=22 hce=1 is=33\n",
++                             "THOR UFS: mapped\n", "THOR UFS: map failed\n",
++                             "THOR UFS: cap=11 ver=300 hcs=22 hce=1 is=33\n"
++                             "THOR UFS: list=00000002:12340000 rsr=1 dbr=10\n"
++                             "THOR UFS: ie=44 tm_dbr=20\n"
++                             "THOR UFS: snapshot complete -- photograph above\n"};
++    if (mode <= 4) {
++        assert(strcmp(output, expected[mode]) == 0);
++    } else {
++        assert(strstr(output, expected[1]) != NULL);
++        assert(strstr(output, "snapshot complete") != NULL);
++        if (mode == 8) {
++            assert(strstr(output, "THOR SMMU: map failed\n") != NULL);
++        } else if (mode == 10) {
++            assert(strstr(output, "stream matching not reported\n") != NULL);
++        } else {
++            assert(strstr(output, mode == 7 ? "matches=0 extended=0" : mode == 16 ? "matches=2 extended=0" :
++                          mode == 9 ? "matches=1 extended=1" : "matches=1 extended=0") != NULL);
++            if (mode != 7) assert(strstr(output, "THOR SMMU: n=2 smr=") != NULL);
++            assert(strstr(output, "THOR SMMU: n=0 smr=") == NULL);
++            assert((strstr(output, "THOR SMMU: n=1 smr=") != NULL) == (mode == 16));
++        }
++        if (mode == 11 || mode == 18 || mode == 21) {
++            assert(strstr(output, mode == 18 ? "cb=74 cbar=10000 cba2r=1" : "cb=0 cbar=10000 cba2r=1") != NULL);
++            assert(strstr(output, "sctlr=1 tcr=80000020 tcr2=3") != NULL);
++            assert(strstr(output, "ttbr0=00000008:ff3fc000") != NULL);
++            assert(strstr(output, "ttbr1=00000000:00000000") != NULL);
++        } else if (mode == 12 || mode == 13 || mode == 20) {
++            assert(strstr(output, "context skipped (layout out of bounds)") != NULL);
++        } else if (mode == 14 || mode == 15) {
++            assert(strstr(output, "context map failed") != NULL);
++        } else if (mode == 16 || mode == 17 || mode == 19) {
++            assert(strstr(output, "context skipped (route not unique active translate)") != NULL);
++        }
++    }
++    return 0;
++}
++'''
++
++
++def main():
++    source = Path(sys.argv[1]).read_text()
++    start = source.index("\tuint32_t ufsprobe = 0;")
++    end = source.index("\n#endif", start)
++    body = source[start:end].replace("printf(", "fake_printf(")
++    # The loader must reject an invalid log range before its first consumer.
++    loader = (Path(__file__).resolve().parents[1] / "xnuloader/loader.c").read_text()
++    returned = loader[loader.index("/* --- the kernel came back"):]
++    assert returned.index("!thor_log_range_valid(") < returned.index("write_logs(klog, klog_len)")
++    guard_start = returned.index("\t/* Check before compose_logs")
++    guard = returned[guard_start:returned.index("\n#endif", guard_start)]
++    with tempfile.TemporaryDirectory(prefix="thor-ufs-probe-") as temp:
++        c, exe = Path(temp) / "test.c", Path(temp) / "test"
++        helper = source[source.index("struct thor_ufs_snapshot {"):source.index("\n#endif\n\nvoid\nbsd_init(void)")].replace("printf(", "fake_printf(").replace(
++            "*(volatile uint32_t *)(ufs + off) = value;", "fake_probe_write(ufs, off, value);")
++        c.write_bytes((HEADER + RAM_STUB + helper + "\nstatic void probe(void) {\n" + body +
++                       TEST.replace("GUARD_BODY", guard)).encode())
++        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1",
++                        "-I", str(Path(__file__).resolve().parents[1] / "xnuloader"),
++                        str(c), "-o", str(exe)], check=True)
++        for mode in range(4):
++            subprocess.run([str(exe), str(mode)], check=True)
++        for hold in (0, 90000, 120000, 120001, 0xffffffff):
++            subprocess.run([str(exe), "4", str(hold)], check=True)
++        for mode in range(5, 176):
++            subprocess.run([str(exe), str(mode), "0" if mode >= 22 else "90000"], check=True)
++    print("Actual BSD probe: 180 cases passed: snapshots, guarded stop/HCE-only/PHY-GET/UIC-link stages, 5s deadline edges, stale/error/timeouts, no DMA")
++    print("Returned-log guard precedes consumption; mocked mapping is not hardware evidence")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/test-ufs-restore.py b/tools/test-ufs-restore.py
+new file mode 100644
+index 0000000..bf52a7e
+--- /dev/null
++++ b/tools/test-ufs-restore.py
+@@ -0,0 +1,245 @@
++#!/usr/bin/env python3
++"""Compile the real native/loader restore functions against fake MMIO; never use a phone."""
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++HARDWARE = r'''
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define bzero(p, n) memset((p), 0, (n))
++#define __builtin_arm_yield() ((void)0)
++#define READ_SYSREG(x) clock_tick()
++static int mode;
++static uint64_t ticks;
++static unsigned writes, base_writes, db_reads;
++static uint32_t regs[0x84 / 4];
++static uint8_t hc_area[4096];
++static uint32_t hc_list_lo, hc_list_hi, hc_uefi_lo = 0x11100000, hc_uefi_hi;
++static uint64_t clock_tick(void) { return ticks += 1000000; }
++static uint64_t mach_absolute_time(void) { return clock_tick(); }
++static uint64_t hc_us_since(uint64_t start) { return clock_tick() - start; }
++static uint64_t hc_ms_since(uint64_t start) { return clock_tick() - start; }
++static uint32_t fake_read(uint32_t reg) {
++    assert(reg < sizeof(regs) && (reg & 3) == 0);
++    if (reg == 0x58 && mode == 5 && db_reads++ == 0) {
++        regs[0x50 / 4] = 0x33300000; regs[0x54 / 4] = 0;
++    }
++    return regs[reg / 4];
++}
++static void fake_write(uint32_t reg, uint32_t value) {
++    assert(reg < sizeof(regs) && (reg & 3) == 0); writes++;
++    if (reg == 0x50 || reg == 0x54) {
++        /* The old base can only replace an idle, positively stopped list. */
++        assert(regs[0x58 / 4] == 0 && regs[0x78 / 4] == 0 && regs[0x60 / 4] == 0);
++        base_writes++;
++    }
++    if (reg == 0x5c) {
++        assert(value == 0);
++        if (mode == 8) regs[0x58 / 4] = 0;
++    } else if (reg == 0x64) {
++        regs[reg / 4] &= ~value;
++    } else if (reg == 0x60 && value == 0 && mode == 4) {
++        /* A controller which never acknowledges STOP. */
++    } else {
++        regs[reg / 4] = value;
++    }
++    if (reg == 0x60 && value == 1 && mode == 9) regs[0x58 / 4] = 1;
++    if (reg == 0x60 && value == 0 && mode == 10) {
++        regs[0x50 / 4] = 0x33300000; regs[0x54 / 4] = 0;
++    }
++}
++#define hc_read fake_read
++#define hc_write fake_write
++#define hc_rd fake_read
++#define hc_wr fake_write
++static void clean_dcache(uint64_t a, uint64_t b) { (void)a; (void)b; }
++static void flush_dcache(uint64_t a, uint64_t b) { (void)a; (void)b; }
++static void quiet_print(const char *s, ...) { (void)s; }
++#define print quiet_print
++static void hc_print_state(const char *s) { (void)s; }
++'''
++NATIVE = r'''
++static uint32_t list_in = 1, switched_out;
++static bool hc_restore_failed;
++static struct { uint32_t uefi_lo, uefi_hi; uint32_t *list_in, *switched_out; } hc_loader;
++static uint32_t hc_cnr_in = 0x80;
++static uint64_t hc_switch_out_count;
++'''
++LOADER = r'''
++static int hc_known = 1, hc_recovery_failed;
++static struct {
++    struct { uint32_t take_back; } loader_native;
++    struct { uint32_t switched_in, cnr_at_switch; } kernel_native;
++} block_shared;
++'''
++MAIN = r'''
++int main(int argc, char **argv) {
++    assert(argc == 2); mode = atoi(argv[1]);
++    /* Both compilation variants use one backing register file. */
++    hc_list_lo = (uint32_t)(uintptr_t)hc_area;
++    hc_list_hi = (uint32_t)((uint64_t)(uintptr_t)hc_area >> 32);
++    regs[0x50 / 4] = hc_list_lo; regs[0x54 / 4] = hc_list_hi;
++    regs[0x34 / 4] = 1; regs[0x60 / 4] = 1; regs[0x64 / 4] = 0x81;
++    if (mode == 1) { regs[0x50 / 4] = 0x33300000; regs[0x54 / 4] = 0; }
++    if (mode == 2) { regs[0x50 / 4] = hc_uefi_lo; regs[0x54 / 4] = hc_uefi_hi; }
++    if (mode == 2 || mode == 3 || mode == 8) regs[0x58 / 4] = 1;
++    if (mode == 6) regs[0x34 / 4] = 0;
++    if (mode == 7) regs[0x78 / 4] = 1;
++    bool success;
++INVOKE
++    assert(success == (mode == 0 || mode == 8));
++    if (mode == 1 || mode == 2 || mode == 5 || mode == 6 || mode == 7) assert(writes == 0);
++    if (mode == 3 || mode == 4 || mode == 10) assert(base_writes == 0);
++    if (mode == 0 || mode == 8 || mode == 9) assert(base_writes == 2);
++    return 0;
++}
++'''
++
++
++def function(source, name, optional=False):
++    match = re.search(r"static (?:inline )?(?:void|bool|int)\n" + name + r"\([^)]*\)\n\{.*?\n\}", source, re.S)
++    if optional and not match:
++        return ""
++    assert match, name
++    return match.group()
++
++
++def program(native, source):
++    prefix = "UFSHC_" if native else "HC_"
++    definitions = "\n".join(line for line in source.splitlines()
++                            if re.match(r"#define " + prefix + r"[A-Z0-9_]+\s", line))
++    if native:
++        result = re.search(r"struct hc_put_back_result \{.*?\n\};", source, re.S)
++        assert result
++        functions = result.group() + "\n" + function(source, "hc_owns_list", True) + "\n" + function(source, "hc_put_back")
++        invoke = r'''
++    hc_loader.uefi_lo = hc_uefi_lo; hc_loader.uefi_hi = hc_uefi_hi;
++    hc_loader.list_in = &list_in; hc_loader.switched_out = &switched_out;
++    struct hc_put_back_result result; hc_put_back(&result); success = result.ok;
++    assert(switched_out == (unsigned)success && hc_switch_out_count == (unsigned)success);
++    assert(list_in == (success ? 0u : 1u));
++    (void)hc_restore_failed;
++    unsigned previous = writes;
++    if (!success) { hc_put_back(&result); assert(writes == previous); }
++'''
++        port = NATIVE
++    else:
++        functions = function(source, "hc_list_is_uefis") + "\n" + function(source, "hc_take_back")
++        invoke = r'''
++    block_shared.kernel_native.switched_in = 1;
++    block_shared.kernel_native.cnr_at_switch = 0x80;
++    hc_take_back("host-test"); success = hc_list_is_uefis();
++    assert(hc_recovery_failed == !success);
++    unsigned previous = writes;
++    hc_take_back("second call must not retry a latched failure");
++    assert(writes == previous);
++'''
++        port = LOADER
++    # Shared fake-clock and logging stubs are intentionally unused by one variant.
++    return (HARDWARE + definitions + "\n" + port + functions + MAIN.replace("INVOKE", invoke))
++
++
++def run_suite(native, source, temp, legacy=False):
++    c = temp / ("native.c" if native else "loader.c")
++    exe = c.with_suffix("")
++    c.write_bytes(program(native, source).encode())
++    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
++                    "-O1", str(c), "-o", str(exe)], check=True)
++    cases = [3] if legacy else range(11)
++    for mode in cases:
++        result = subprocess.run([str(exe), str(mode)], capture_output=True, text=True)
++        if legacy:
++            assert result.returncode != 0 and "Assertion" in result.stderr, "old timeout bug not reproduced"
++        else:
++            if result.returncode:
++                raise AssertionError(f"{'native' if native else 'loader'} mode {mode}: {result.stderr}")
++
++
++def test_callers(temp):
++    source = (ROOT / "drivers/storage/hakios.ufs.c").read_text()
++    body = function(source, "ufs_native_out") + "\n" + function(source, "ufs_read")
++    c = temp / "callers.c"
++    c.write_bytes((r'''
++#include <assert.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#define EIO 5
++#define EINVAL 22
++static int ufs_lock, fail_restore, native_reads, mailbox_reads, restores;
++static bool ufs_dead, ufs_native_on = true, ufs_write_busy;
++static unsigned ufs_native_fallbacks;
++static uint8_t ufs_lun[] = {0};
++static struct { struct { char name[8]; } part[1]; } page;
++static typeof(page) *ufs_page = &page;
++static void lck_mtx_lock(int *p) { (void)p; }
++static void lck_mtx_unlock(int *p) { (void)p; }
++static int ufshc_switch_out(const char *why) { (void)why; restores++; return fail_restore ? EIO : 0; }
++static bool ufshc_recovery_failed(void) { return fail_restore; }
++static uint64_t ufs_part_bytes(uint32_t part) { (void)part; return 4096; }
++static int ufs_read_native(uint32_t part, uint64_t off, uint8_t *p, uint64_t n) {
++    (void)part; (void)off; (void)p; (void)n; native_reads++; return EIO;
++}
++static int ufs_read_mailbox(uint32_t part, uint64_t off, uint8_t *p, uint64_t n) {
++    (void)part; (void)off; (void)p; (void)n;
++    if (ufs_dead || ufshc_recovery_failed()) return EIO;
++    mailbox_reads++; return 0;
++}
++''' + body + r'''
++int main(void) {
++    uint8_t data;
++    fail_restore = 1;
++    assert(ufs_read(0, 0, &data, 1) == EIO);
++    assert(ufs_dead && restores == 1 && native_reads == 1 && mailbox_reads == 0);
++    assert(ufs_read(0, 0, &data, 1) == EIO && mailbox_reads == 0);
++    ufs_dead = false; fail_restore = 0; ufs_native_on = true;
++    assert(ufs_read(0, 0, &data, 1) == 0 && mailbox_reads == 1);
++    assert(restores == 2 && !ufs_dead);
++    assert(ufs_read(0, 4096, &data, 1) == EINVAL && mailbox_reads == 1);
++    return 0;
++}
++''').encode())
++    exe = c.with_suffix("")
++    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-format", "-O1",
++                    str(c), "-o", str(exe)], check=True)
++    subprocess.run([str(exe)], check=True, capture_output=True)
++    loader = (ROOT / "xnuloader/loader.c").read_text()
++    for name in ("ufs_survey", "block_start", "block_io2_probe"):
++        f = function(loader, name)
++        assert "if (!hc_list_is_uefis()) return;" in f, name
++    init = function(loader, "hc_init")
++    assert "if (hc_recovery_failed) return 0;" in init
++    assert "hc_recovery_failed = 1;" in init and "that is UEFI's now" not in init
++    run = function(loader, "run_kernel")
++    assert run.index("if (hc_recovery_failed) return 0;") < run.index("parse_payload(")
++    assert "if (!hc_init()) return 0;" in run
++    usb = function(loader, "fb_command")
++    assert usb.index("if (hc_recovery_failed &&") < usb.index('else if (starts_with(cmd, "download:"))')
++    for command in ("download:", "oem ramdisk", "oem run", "oem selftest", "oem hang"):
++        assert 'starts_with(cmd, "' + command + '")' in usb[:usb.index("\n\t{", usb.index("if (hc_recovery_failed &&"))]
++    quiesce = function((ROOT / "drivers/storage/hakios.ufshc.c").read_text(), "hc_put_back")
++    assert "if (hc_restore_failed) return;" in quiesce
++
++
++def main():
++    paths = ["drivers/storage/hakios.ufshc.c", "xnuloader/loader.c"]
++    with tempfile.TemporaryDirectory(prefix="ufs-restore-") as directory:
++        temp = Path(directory)
++        for native, path in zip((True, False), paths):
++            old = subprocess.check_output(["git", "-C", str(ROOT), "show", "HEAD:" + path], text=True)
++            run_suite(native, old, temp, legacy=True)
++            run_suite(native, (ROOT / path).read_text(), temp)
++        test_callers(temp)
++    print("Both old unsafe restores reproduced; 22 fixed restore cases and caller/fallback gates passed")
++    print("Fake MMIO only: no controller or phone was accessed")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/xnu/files/osfmk/arm64/gic_v3_irq.c b/xnu/files/osfmk/arm64/gic_v3_irq.c
+index 63ffd4b..22c61c1 100644
+--- a/xnu/files/osfmk/arm64/gic_v3_irq.c
++++ b/xnu/files/osfmk/arm64/gic_v3_irq.c
+@@ -23,10 +23,12 @@
+  *
+  * Registers come from the device tree node /arm-io/gic:
+  *   reg = <distributor offset, size, redistributor offset, size>
++ *   redistributor-stride = <u64 bytes> (optional; legacy trees use 0x20000)
+  */
+ #include <mach/mach_types.h>
+ #include <kern/debug.h>
+ #include <kern/simple_lock.h>
++#include <string.h>
+ #include <os/atomic_private.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_internal.h>
+@@ -79,7 +81,7 @@
+ #define GIC_PRIORITY_DEFAULT    0xa0
+ 
+ static vm_offset_t gicd_base, gicr_base;
+-static vm_size_t   gicr_size;
++static vm_size_t   gicr_size, gicr_stride = GICR_FRAME_SIZE;
+ static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
+ 
+ /*
+@@ -392,6 +394,35 @@ gic_v3_irq_cpu_shutdown(void)
+ 	__builtin_arm_isb(ISB_SY);
+ }
+ 
++static int
++gic_region_valid(uint64_t base, uint64_t offset, uint64_t size)
++{
++	uint64_t max = ~(uint64_t)0;
++	return offset <= max - base && size >= 0x10000 && size <= max - (base + offset) &&
++	       ((base + offset) & 0xffff) == 0 && (size & 0xffff) == 0;
++}
++
++static int
++gic_redist_layout_valid(uint64_t size, uint64_t stride)
++{
++	return size >= GICR_FRAME_SIZE && stride >= GICR_FRAME_SIZE && stride <= size && (stride & 0xffff) == 0;
++}
++
++static vm_size_t
++gic_redist_stride_from_dt(DTEntry entry, uint64_t size)
++{
++	void const *prop;
++	unsigned int prop_size;
++	uint64_t stride = GICR_FRAME_SIZE;
++
++	if (SecureDTGetProperty(entry, "redistributor-stride", &prop, &prop_size) == kSuccess) {
++		if (prop_size != sizeof(stride)) panic("gic: invalid redistributor-stride property");
++		memcpy(&stride, prop, sizeof(stride));
++	}
++	if (!gic_redist_layout_valid(size, stride)) panic("gic: invalid redistributor range/stride");
++	return stride;
++}
++
+ static vm_offset_t
+ gic_find_redistributor(void)
+ {
+@@ -399,15 +430,17 @@ gic_find_redistributor(void)
+ 	/* GICR_TYPER[63:32] packs Aff3.Aff2.Aff1.Aff0 */
+ 	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
+ 
+-	for (vm_offset_t frame = gicr_base; frame + GICR_FRAME_SIZE <= gicr_base + gicr_size; frame += GICR_FRAME_SIZE) {
++	for (vm_size_t offset = 0; offset < gicr_size && gicr_size - offset >= GICR_FRAME_SIZE;) {
++		vm_offset_t frame = gicr_base + offset;
+ 		uint64_t typer = *(volatile uint64_t *)(frame + GICR_TYPER);
+ 
+ 		if ((uint32_t)(typer >> 32) == affinity) {
+ 			return frame;
+ 		}
+-		if (typer & GICR_TYPER_LAST) {
++		if ((typer & GICR_TYPER_LAST) || gicr_stride > gicr_size - offset) {
+ 			break;
+ 		}
++		offset += gicr_stride;
+ 	}
+ 	panic("gic: no redistributor for MPIDR 0x%llx", mpidr);
+ }
+@@ -430,9 +463,14 @@ gic_v3_irq_cpu_init(void)
+ 		    prop_size < 4 * sizeof(uint64_t)) {
+ 			panic("gic: no usable /arm-io/gic node in the device tree");
+ 		}
+-		uint64_t const *reg = prop;
++		uint64_t reg[4];
++		memcpy(reg, prop, sizeof(reg));
+ 		vm_offset_t soc_base = pe_arm_get_soc_base_phys();
+ 
++		if (!gic_region_valid(soc_base, reg[0], reg[1]) || !gic_region_valid(soc_base, reg[2], reg[3])) {
++			panic("gic: invalid distributor/redistributor physical range");
++		}
++		gicr_stride = gic_redist_stride_from_dt(entry, reg[3]);
+ 		simple_lock_init(&gic_spi_lock, 0);
+ 		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
+ 		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
+diff --git a/xnu/files/osfmk/arm64/loader_return.c b/xnu/files/osfmk/arm64/loader_return.c
+index 6711f87..87bf0bf 100644
+--- a/xnu/files/osfmk/arm64/loader_return.c
++++ b/xnu/files/osfmk/arm64/loader_return.c
+@@ -243,7 +243,7 @@ loader_jump(uint64_t reason, uint64_t code)
+ 	tcr = __builtin_arm_rsr64("TCR_EL1");
+ 	t0sz = tcr & 0x3f;
+ 	/* The TTBR0 walk must start at L1 (1 GB per entry) and reach the stub. */
+-	if (t0sz < 25 || t0sz > 33 || (stub >> (64 - t0sz)) != 0) {
++	if (((tcr >> 14) & 3) != 0 || t0sz < 25 || t0sz > 33 || (stub >> (64 - t0sz)) != 0) {
+ 		return;
+ 	}
+ 	loader_return_entered = true;
+@@ -255,7 +255,8 @@ loader_jump(uint64_t reason, uint64_t code)
+ 	 * firmware switch this one off. It must go as the other cores do (psci_smp_cpu_off()), with
+ 	 * nothing pending: after a panic the "stop" signal and the timer are.
+ 	 */
+-	if (PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
++	/* Checkpoint 10 runs before PE_init_platform publishes the boot arguments. */
++	if (PE_state.bootArgs != NULL && PE_parse_boot_argn("bootcpu", &own_core, sizeof(own_core))) {
+ 		__builtin_arm_wsr64("CNTV_CTL_EL0", CNTV_CTL_EL0_IMASKED);
+ 		gic_v3_irq_cpu_shutdown();
+ 	}
+@@ -266,6 +267,15 @@ loader_jump(uint64_t reason, uint64_t code)
+ 	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_AP(AP_RWNA) |
+ 	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITEBACK);
+ 
++	/* Publish the new return page tables before changing TTBR0. */
++	for (uintptr_t p = (uintptr_t)loader_l1; p < (uintptr_t)loader_l1 + sizeof(loader_l1); p += 64) {
++		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
++	}
++	for (uintptr_t p = (uintptr_t)loader_l2; p < (uintptr_t)loader_l2 + sizeof(loader_l2); p += 64) {
++		__asm__ volatile ("dc cvac, %0" : : "r" (p) : "memory");
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++
+ 	/*
+ 	 * The stub turns the MMU off, and on real hardware dirty cache lines do
+ 	 * not survive that: write the log back to RAM first.
+@@ -404,7 +414,12 @@ loader_return(void)
+ void
+ loader_checkpoint(uint64_t n)
+ {
+-	if (loader_stub_slot[2] == n) {
++	if (loader_stub_slot[1] != 0 && loader_stub_slot[2] == n && !loader_return_entered) {
++		/* BSD diagnostic printf may not have drained to the console yet. */
++		if (n >= 52 && n <= 56) {
++			loader_log_linearize();
++			loader_log_append_msgbuf();
++		}
+ 		loader_jump(2, n);
+ 	}
+ }
+diff --git a/xnu/hakios.patch b/xnu/hakios.patch
+index 3bade39..d6541ed 100644
+--- a/xnu/hakios.patch
++++ b/xnu/hakios.patch
+@@ -462,7 +462,7 @@ index 3e6bffa8c48e..43cffb98bdcc 100644
+  mdevremoveall(void)
+  {
+ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+-index 4df41ba1f61b..b5a79a02a3f5 100644
++index 4df41ba..b1c4f87 100644
+ --- a/bsd/kern/bsd_init.c
+ +++ b/bsd/kern/bsd_init.c
+ @@ -147,6 +147,14 @@
+@@ -480,7 +480,264 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
+  #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
+  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
+  #include <netinet/flow_divert.h>        /* flow_divert_init() */
+-@@ -490,7 +498,7 @@ bsd_init(void)
++@@ -473,6 +481,256 @@ bsd_rooted_ramdisk(void)
++  * of the tro_ucred field so that the uthread structure can be
++  * used like any other.
++  */
+++#if defined(__arm64__)
+++extern void loader_checkpoint(uint64_t n);
+++#include <machine/memory_types.h>
+++
+++struct thor_ufs_snapshot {
+++	uint32_t cap, ver, is, ie, hcs, hce, lo, hi, rsr, dbr, tm_dbr;
+++	uint32_t cr0, id0, id1, matches, index, smr, s2cr;
+++	uint32_t cbar, cba2r, sctlr, tcr, tcr2, ttbr0_lo, ttbr0_hi, ttbr1_lo, ttbr1_hi;
+++};
+++
+++static void
+++thor_ufs_snapshot(vm_offset_t ufs, vm_offset_t smmu, vm_offset_t gr1,
+++    vm_offset_t cb, uint32_t bank, struct thor_ufs_snapshot *s)
+++{
+++#define THOR_R32(base, off) (*(volatile uint32_t *)((base) + (off)))
+++	memset(s, 0, sizeof(*s));
+++	s->cap = THOR_R32(ufs, 0x00); s->ver = THOR_R32(ufs, 0x08);
+++	s->is = THOR_R32(ufs, 0x20); s->ie = THOR_R32(ufs, 0x24);
+++	s->hcs = THOR_R32(ufs, 0x30); s->hce = THOR_R32(ufs, 0x34);
+++	s->lo = THOR_R32(ufs, 0x50); s->hi = THOR_R32(ufs, 0x54);
+++	s->rsr = THOR_R32(ufs, 0x60); s->dbr = THOR_R32(ufs, 0x58);
+++	s->tm_dbr = THOR_R32(ufs, 0x78);
+++	s->cr0 = THOR_R32(smmu, 0x00); s->id0 = THOR_R32(smmu, 0x20);
+++	s->id1 = THOR_R32(smmu, 0x24);
+++	for (uint32_t n = 0; n < (s->id0 & 0xff); n++) {
+++		uint32_t smr = THOR_R32(smmu, 0x800 + 4 * n);
+++		if ((smr & (1u << 31)) && (((smr & 0x7fff) ^ 0xe0) & ~((smr >> 16) & 0x7fff)) == 0) {
+++			s->matches++; s->index = n; s->smr = smr;
+++			s->s2cr = THOR_R32(smmu, 0xc00 + 4 * n);
+++		}
+++	}
+++	s->cbar = THOR_R32(gr1, 4 * bank); s->cba2r = THOR_R32(gr1, 0x800 + 4 * bank);
+++	s->sctlr = THOR_R32(cb, 0x00); s->tcr = THOR_R32(cb, 0x30);
+++	s->tcr2 = THOR_R32(cb, 0x10);
+++	s->ttbr0_lo = THOR_R32(cb, 0x20); s->ttbr0_hi = THOR_R32(cb, 0x24);
+++	s->ttbr1_lo = THOR_R32(cb, 0x28); s->ttbr1_hi = THOR_R32(cb, 0x2c);
+++#undef THOR_R32
+++}
+++
+++static void
+++thor_ufs_write(vm_offset_t ufs, uint32_t off, uint32_t value)
+++{
+++	extern void OSSynchronizeIO(void);
+++	OSSynchronizeIO();
+++	*(volatile uint32_t *)(ufs + off) = value;
+++	OSSynchronizeIO();
+++}
+++
+++static bool
+++thor_ufs_stop(vm_offset_t ufs)
+++{
+++	extern void OSSynchronizeIO(void);
+++	/* EDK2 UfsControllerStop order: task list, transfer list, then HCE reset. No queue is started. */
+++	static const uint32_t stops[] = {0x80, 0x60, 0x34};
+++	for (unsigned i = 0; i < 3; i++) {
+++		uint32_t off = stops[i];
+++		if (*(volatile uint32_t *)(ufs + 0x58) || *(volatile uint32_t *)(ufs + 0x78)) {
+++			printf("THOR UFS: stop refused active doorbell\n");
+++			return false;
+++		}
+++		thor_ufs_write(ufs, off, 0);
+++		unsigned elapsed;
+++		for (elapsed = 0; elapsed < 100; elapsed++) {
+++			if ((*(volatile uint32_t *)(ufs + off) & 1) == 0) break;
+++			delay_for_interval(1, NSEC_PER_MSEC);
+++		}
+++		if (elapsed == 100) {
+++			printf("THOR UFS: stop timeout offset=%x\n", off);
+++			return false;
+++		}
+++	}
+++	OSSynchronizeIO();
+++	if (*(volatile uint32_t *)(ufs + 0x34) || (*(volatile uint32_t *)(ufs + 0x60) & 1) ||
+++	    (*(volatile uint32_t *)(ufs + 0x80) & 1) || *(volatile uint32_t *)(ufs + 0x58) ||
+++	    *(volatile uint32_t *)(ufs + 0x78)) {
+++		printf("THOR UFS: stop final state mismatch\n");
+++		return false;
+++	}
+++	printf("THOR UFS: stopped reset-state no-submission\n");
+++	return true;
+++}
+++
+++static bool
+++thor_ufs_wait(vm_offset_t ufs, uint32_t off, uint32_t mask, uint32_t value, unsigned timeout_ms)
+++{
+++	for (unsigned elapsed = 0; elapsed < timeout_ms; elapsed++) {
+++		if ((*(volatile uint32_t *)(ufs + off) & mask) == value) return true;
+++		delay_for_interval(1, NSEC_PER_MSEC);
+++	}
+++	return false;
+++}
+++
+++static bool
+++thor_ufs_uic(vm_offset_t ufs, bool query_phy, unsigned timeout_ms)
+++{
+++	/* Clear only the old UIC completion; never read the read-to-clear UIC error registers. */
+++	thor_ufs_write(ufs, 0x20, 0x400);
+++	if (*(volatile uint32_t *)(ufs + 0x20) & 0x400) return false;
+++	/* Qualcomm post-HCE check: DME_GET MPHY_TX_FSM_STATE (0x41), lane selector 0. */
+++	thor_ufs_write(ufs, 0x94, query_phy ? 0x00410000 : 0);
+++	thor_ufs_write(ufs, 0x98, 0);
+++	thor_ufs_write(ufs, 0x9c, 0);
+++	if ((*(volatile uint32_t *)(ufs + 0x30) & 8) == 0 ||
+++	    *(volatile uint32_t *)(ufs + 0x60) || *(volatile uint32_t *)(ufs + 0x80) ||
+++	    *(volatile uint32_t *)(ufs + 0x58) || *(volatile uint32_t *)(ufs + 0x78) ||
+++	    (*(volatile uint32_t *)(ufs + 0x34) & 1) == 0 || *(volatile uint32_t *)(ufs + 0x24) ||
+++	    (*(volatile uint32_t *)(ufs + 0x20) & (0x71804 | 0x400))) return false;
+++	thor_ufs_write(ufs, 0x90, query_phy ? 0x01 : 0x16);   /* DME_GET or DME_LINKSTARTUP; no storage request */
+++	if (!thor_ufs_wait(ufs, 0x20, 0x400, 0x400, timeout_ms)) return false;
+++	return (*(volatile uint32_t *)(ufs + 0x98) & 0xff) == 0 &&
+++	    (*(volatile uint32_t *)(ufs + 0x30) & 8) &&
+++	    (*(volatile uint32_t *)(ufs + 0x34) & 1) && *(volatile uint32_t *)(ufs + 0x24) == 0 &&
+++	    *(volatile uint32_t *)(ufs + 0x60) == 0 && *(volatile uint32_t *)(ufs + 0x80) == 0 &&
+++	    *(volatile uint32_t *)(ufs + 0x58) == 0 && *(volatile uint32_t *)(ufs + 0x78) == 0 &&
+++	    (*(volatile uint32_t *)(ufs + 0x20) & 0x71804) == 0;
+++}
+++
+++static void
+++thor_ufs_link(vm_offset_t ufs, uint32_t probe)
+++{
+++	bool passed = false;
+++	if (!thor_ufs_stop(ufs)) return;
+++	thor_ufs_write(ufs, 0x34, 1);
+++	/* Linux ufshcd waits at least 1ms: an immediate HCE=1 read can be just our write. */
+++	delay_for_interval(1, NSEC_PER_MSEC);
+++	if (!thor_ufs_wait(ufs, 0x34, 1, 1, 100) || !thor_ufs_wait(ufs, 0x30, 8, 8, 100) ||
+++	    *(volatile uint32_t *)(ufs + 0x60) || *(volatile uint32_t *)(ufs + 0x80) ||
+++	    *(volatile uint32_t *)(ufs + 0x58) || *(volatile uint32_t *)(ufs + 0x78) ||
+++	    *(volatile uint32_t *)(ufs + 0x24) || (*(volatile uint32_t *)(ufs + 0x20) & 0x71804)) goto done;
+++	if (probe == 10) {
+++		passed = true;
+++	} else if (probe >= 11) {
+++		/* shortcut: one PHY query after 100ms settling; not Linux's repeated-GET polling loop. */
+++		delay_for_interval(100, NSEC_PER_MSEC);
+++		passed = thor_ufs_uic(ufs, true, 100) && *(volatile uint32_t *)(ufs + 0x9c) == 1;
+++		/* SM8450 reference uses a 5000ms UIC deadline; one command, never retries. */
+++		if (passed && probe == 12) passed = thor_ufs_uic(ufs, false, 5000) &&
+++		    (*(volatile uint32_t *)(ufs + 0x30) & 1);
+++	} else {
+++		passed = thor_ufs_uic(ufs, false, 100) && (*(volatile uint32_t *)(ufs + 0x30) & 1);
+++	}
+++	done:
+++	/* No queue has been installed or started; do not hand an enabled controller back to firmware. */
+++	if (!thor_ufs_stop(ufs) || !passed) {
+++		printf("THOR UFS: link experiment failed or final stop unconfirmed\n");
+++		return;
+++	}
+++	if (probe == 9) printf("THOR UFS: link restarted stopped no-dma\n");
+++	else if (probe == 10) printf("THOR UFS: hce reenabled stopped no-uic\n");
+++	else if (probe == 11) printf("THOR UFS: phy hibern8 confirmed stopped no-dma\n");
+++	else printf("THOR UFS: phy-checked link restarted stopped no-dma\n");
+++}
+++
+++static void
+++thor_ufs_old_list(vm_offset_t ufs, vm_offset_t smmu, vm_offset_t gr1,
+++    vm_offset_t cb, uint32_t bank, uint32_t id1, uint32_t probe)
+++{
+++	extern vm_offset_t io_map(vm_map_offset_t, vm_size_t, unsigned int, vm_prot_t, bool);
+++	extern void OSSynchronizeIO(void);
+++	struct thor_ufs_snapshot before, after;
+++	uint32_t words[8], again[8];
+++	OSSynchronizeIO();
+++	thor_ufs_snapshot(ufs, smmu, gr1, cb, bank, &before);
+++	uint64_t list = ((uint64_t)before.hi << 32) | before.lo;
+++	uint64_t page = list & ~0x3fffULL;
+++	/* Only the reviewed native context and idle controller may reach an old RAM mapping. */
+++	if (before.cap != 0x1587031f || before.ver != 0x300 || before.hce != 1 ||
+++	    (before.hcs & 0xf) != 0xf || before.rsr != 1 || before.dbr || before.tm_dbr || before.ie ||
+++	    (before.is & 0x71804) || (before.cr0 & 1) || !(before.id0 & (1u << 27)) ||
+++	    ((before.id0 & (1u << 8)) && (before.cr0 & (1u << 3))) ||
+++	    before.id1 != id1 || id1 != 0x6000004b || before.matches != 1 || before.s2cr != bank ||
+++	    before.cbar != 0x1f000 || before.cba2r != 1 || before.sctlr != 0x0a9f00e0 ||
+++	    before.tcr || before.tcr2 != 0x60 || before.ttbr0_lo || before.ttbr0_hi ||
+++	    before.ttbr1_lo || before.ttbr1_hi || (list & 0x3ff) ||
+++	    page < 0xf8000000ULL || page > 0xffc00000ULL - 0x4000 || list - page > 0x4000 - 32) {
+++		printf("THOR UFS: old-utrd32 rejected before mapping\n");
+++		return;
+++	}
+++	if (probe >= 8 && probe <= 12) {
+++		if (probe == 8) (void)thor_ufs_stop(ufs);
+++		else thor_ufs_link(ufs, probe);
+++		return;
+++	}
+++	/* Original non-secure DXE RAM is WB, outside both current Mu/XNU allocation pools and DT reservations. */
+++	vm_offset_t ram = io_map(page, 0x4000, VM_WIMG_DEFAULT, VM_PROT_READ, false);
+++	if (!ram) {
+++		printf("THOR UFS: old-utrd32 map failed\n");
+++		return;
+++	}
+++	volatile uint32_t *src = (volatile uint32_t *)(ram + (vm_offset_t)(list - page));
+++	OSSynchronizeIO();
+++	for (unsigned i = 0; i < 8; i++) words[i] = src[i];
+++	OSSynchronizeIO();
+++	for (unsigned i = 0; i < 8; i++) again[i] = src[i];
+++	OSSynchronizeIO();
+++	thor_ufs_snapshot(ufs, smmu, gr1, cb, bank, &after);
+++	if (memcmp(&before, &after, sizeof(before)) || memcmp(words, again, sizeof(words))) {
+++		printf("THOR UFS: old-utrd32 changed during snapshot\n");
+++		return;
+++	}
+++	printf("THOR UFS: utrd=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+++	    words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+++	/* shortcut: snapshot only; descriptor reuse needs separate format, ownership and timeout proofs. */
+++	printf("THOR UFS: old-utrd32 stable read-only\n");
+++	if (probe == 7) {
+++		uint64_t ucd = ((uint64_t)words[5] << 32) | words[4];
+++		uint64_t cmd_page = ucd & ~0x3fffULL;
+++		/* CT 0 is legacy SCSI, CT 1 UFS storage; the UPIU must independently be a read. */
+++		if ((words[0] >> 28) > 1 || ((words[0] >> 25) & 3) != 2 || (words[2] & 0xff) ||
+++		    (ucd & 0x7f) || cmd_page < 0xf8000000ULL || cmd_page > 0xffc00000ULL - 0x4000 ||
+++		    ucd - cmd_page > 0x4000 - 32) {
+++			printf("THOR UFS: old command rejected before mapping\n");
+++			return;
+++		}
+++		vm_offset_t cmd_ram = cmd_page == page ? ram :
+++		    io_map(cmd_page, 0x4000, VM_WIMG_DEFAULT, VM_PROT_READ, false);
+++		if (!cmd_ram) {
+++			printf("THOR UFS: old command map failed\n");
+++			return;
+++		}
+++		volatile uint32_t *cmd = (volatile uint32_t *)(cmd_ram + (vm_offset_t)(ucd - cmd_page));
+++		uint32_t upiu[8], upiu_again[8];
+++		OSSynchronizeIO();
+++		for (unsigned i = 0; i < 8; i++) upiu[i] = cmd[i];
+++		OSSynchronizeIO();
+++		for (unsigned i = 0; i < 8; i++) upiu_again[i] = cmd[i];
+++		for (unsigned i = 0; i < 8; i++) again[i] = src[i];
+++		OSSynchronizeIO();
+++		thor_ufs_snapshot(ufs, smmu, gr1, cb, bank, &after);
+++		const uint8_t *u = (const uint8_t *)upiu;
+++		uint32_t expected = (uint32_t)u[12] << 24 | (uint32_t)u[13] << 16 | (uint32_t)u[14] << 8 | u[15];
+++		uint32_t blocks = u[16] == 0x28 ? (uint32_t)u[23] << 8 | u[24] :
+++		    (uint32_t)u[26] << 24 | (uint32_t)u[27] << 16 | (uint32_t)u[28] << 8 | u[29];
+++		if (memcmp(words, again, sizeof(words)) || memcmp(upiu, upiu_again, sizeof(upiu)) ||
+++		    memcmp(&before, &after, sizeof(before)) || u[0] != 1 || (u[1] & 0x60) != 0x40 ||
+++		    u[2] >= 8 || (u[4] & 0xf) || u[8] || u[10] || u[11] ||
+++		    (u[16] != 0x28 && u[16] != 0x88) || !expected || !blocks || expected % blocks ||
+++		    expected / blocks < 512 || expected / blocks > 65536 ||
+++		    ((expected / blocks) & ((expected / blocks) - 1))) {
+++			printf("THOR UFS: old command unstable or not a bounded read encoding\n");
+++			return;
+++		}
+++		printf("THOR UFS: old command lun=%u tag=%u op=%x bytes=%u blocks=%u\n",
+++		    u[2], u[3], u[16], expected, blocks);
+++		/* No PRDT access or replay: this proves encoding, not safe old DMA destinations. */
+++		printf("THOR UFS: old-read-command stable read-only\n");
+++	}
+++}
+++#endif
+++
++ void
++ bsd_init(void)
++ {
++@@ -490,7 +748,7 @@ bsd_init(void)
+  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_BSD_INIT);
+  #endif
+  
+@@ -489,7 +746,134 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
+  
+  #if DEBUG_BSDINIT
+  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
+-@@ -976,6 +984,15 @@ bsd_init(void)
++@@ -690,6 +948,9 @@ bsd_init(void)
++ 	/* Initialize the file systems. */
++ 	bsd_init_kprintf("calling vfsinit\n");
++ 	vfsinit();
+++#if defined(__arm64__)
+++	loader_checkpoint(52);
+++#endif
++ 
++ #if CONFIG_PROC_UUID_POLICY
++ 	/* Initial proc_uuid_policy subsystem */
++@@ -856,6 +1117,9 @@ bsd_init(void)
++ 	bsd_init_kprintf("calling inittodr\n");
++ 	inittodr(0);
++ 
+++#if defined(__arm64__)
+++	loader_checkpoint(53);
+++#endif
++ 	/* Mount the root file system. */
++ 	while (TRUE) {
++ 		int err;
++@@ -887,6 +1151,106 @@ bsd_init(void)
++ 		printf("cannot mount root, errno = %d\n", err);
++ 	}
++ 
+++#if defined(__arm64__)
+++	uint32_t ufsprobe = 0;
+++	if (PE_parse_boot_argn("ufsprobe", &ufsprobe, sizeof(ufsprobe)) && ufsprobe) {
+++		/*
+++		 * Bring-up probe, opt-in: is the UFS controller ABL handed over still running?
+++		 * Read-only, a few registers, nothing written (see BRINGUP.md: storage on this port).
+++		 * Reading an unpowered controller faults, so this must never run by default.
+++		 */
+++		extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+++		vm_offset_t ufs = ml_io_map(0x1d84000, 0x3000);
+++		if (ufs == 0) {
+++			printf("THOR UFS: map failed\n");
+++		} else if (ufsprobe == 2) {
+++			/* Isolate mapping from device accesses before attempting any register load. */
+++			printf("THOR UFS: mapped\n");
+++		} else {
+++			printf("THOR UFS: cap=%x ver=%x hcs=%x hce=%x is=%x\n",
+++			    *(volatile uint32_t *)(ufs + 0x00), *(volatile uint32_t *)(ufs + 0x08),
+++			    *(volatile uint32_t *)(ufs + 0x30), *(volatile uint32_t *)(ufs + 0x34),
+++			    *(volatile uint32_t *)(ufs + 0x20));
+++			if (ufsprobe >= 3) {
+++				/* Read status only; omit the read-to-clear UIC error registers. */
+++				printf("THOR UFS: list=%08x:%08x rsr=%x dbr=%x\n",
+++				    *(volatile uint32_t *)(ufs + 0x54), *(volatile uint32_t *)(ufs + 0x50),
+++				    *(volatile uint32_t *)(ufs + 0x60), *(volatile uint32_t *)(ufs + 0x58));
+++				printf("THOR UFS: ie=%x tm_dbr=%x\n",
+++				    *(volatile uint32_t *)(ufs + 0x24), *(volatile uint32_t *)(ufs + 0x78));
+++				if (ufsprobe >= 4) {
+++					/* thor DT: Apps SMMU phandle 0x5b, UFS stream 0xe0; never detach it. */
+++					vm_offset_t smmu = ml_io_map(0x15000000, 0x1000);
+++					if (smmu == 0) {
+++						printf("THOR SMMU: map failed\n");
+++					} else {
+++						uint32_t cr0 = *(volatile uint32_t *)(smmu + 0x00);
+++						uint32_t id0 = *(volatile uint32_t *)(smmu + 0x20);
+++						uint32_t id1 = *(volatile uint32_t *)(smmu + 0x24);
+++						printf("THOR SMMU: cr0=%x id0=%x id1=%x sid=e0\n", cr0, id0, id1);
+++						if (id0 & (1u << 27)) {
+++							uint32_t extended = ((id0 & (1u << 8)) && (cr0 & (1u << 3))) ? 1 : 0;
+++							uint32_t sid_mask = extended ? 0xffff : 0x7fff, matches = 0, route = 0;
+++							for (uint32_t n = 0; n < (id0 & 0xff); n++) {
+++								uint32_t smr = *(volatile uint32_t *)(smmu + 0x800 + 4 * n);
+++								uint32_t s2cr = *(volatile uint32_t *)(smmu + 0xc00 + 4 * n);
+++								uint32_t valid = extended ? (s2cr & (1u << 10)) : (smr & (1u << 31));
+++								if (valid && (((smr & sid_mask) ^ 0xe0) & ~((smr >> 16) & sid_mask)) == 0) {
+++									printf("THOR SMMU: n=%u smr=%08x s2cr=%08x\n", n, smr, s2cr);
+++									matches++;
+++									route = s2cr;
+++								}
+++							}
+++							printf("THOR SMMU: matches=%u extended=%u\n", matches, extended);
+++							if (ufsprobe >= 5) {
+++								uint32_t page_bytes = (id1 >> 31) ? 0x10000 : 0x1000;
+++								uint32_t pages = 2u << ((id1 >> 28) & 7), bank = route & 0xff;
+++								if (matches != 1 || ((route >> 16) & 3) != 0 || (cr0 & 1)) {
+++									printf("THOR SMMU: context skipped (route not unique active translate)\n");
+++								} else if (bank >= (id1 & 0xff) || (id1 & 0xff) > pages ||
+++								    2ULL * pages * page_bytes != 0x100000) {
+++									/* Both mappings must remain inside this DT's 1 MiB SMMU window. */
+++									printf("THOR SMMU: context skipped (layout out of bounds)\n");
+++								} else {
+++									vm_offset_t gr1 = ml_io_map(0x15000000 + page_bytes, 0x1000);
+++									vm_offset_t cb = gr1 ? ml_io_map(0x15000000 + (pages + bank) * page_bytes, 0x1000) : 0;
+++									if (!gr1 || !cb) {
+++										printf("THOR SMMU: context map failed\n");
+++									} else {
+++										printf("THOR SMMU: cb=%u cbar=%x cba2r=%x\n", bank,
+++										    *(volatile uint32_t *)(gr1 + 4 * bank), *(volatile uint32_t *)(gr1 + 0x800 + 4 * bank));
+++										printf("THOR SMMU: sctlr=%x tcr=%x tcr2=%x\n",
+++										    *(volatile uint32_t *)(cb + 0x00), *(volatile uint32_t *)(cb + 0x30),
+++										    *(volatile uint32_t *)(cb + 0x10));
+++										printf("THOR SMMU: ttbr0=%08x:%08x\n",
+++										    *(volatile uint32_t *)(cb + 0x24), *(volatile uint32_t *)(cb + 0x20));
+++										printf("THOR SMMU: ttbr1=%08x:%08x\n",
+++										    *(volatile uint32_t *)(cb + 0x2c), *(volatile uint32_t *)(cb + 0x28));
+++										if (ufsprobe >= 6 && ufsprobe <= 12) thor_ufs_old_list(ufs, smmu, gr1, cb, bank, id1, ufsprobe);
+++									}
+++								}
+++							}
+++						} else {
+++							printf("THOR SMMU: stream matching not reported\n");
+++						}
+++					}
+++				}
+++				printf("THOR UFS: snapshot complete -- photograph above\n");
+++				uint32_t photo_ms = 0;
+++				if (PE_parse_boot_argn("hold_ms", &photo_ms, sizeof(photo_ms)) && photo_ms > 0 && photo_ms <= 120000) {
+++					delay_for_interval(photo_ms, NSEC_PER_MSEC);
+++				}
+++			}
+++		}
+++		loader_checkpoint(56);
+++	}
+++	/* Bring-up: hold here so the log stays on the panel long enough to photograph. */
+++	uint32_t hold_ms = 0;
+++	if (PE_parse_boot_argn("hold_ms", &hold_ms, sizeof(hold_ms)) && hold_ms > 0 && hold_ms <= 120000) {
+++		delay_for_interval(hold_ms, NSEC_PER_MSEC);
+++	}
+++	loader_checkpoint(54);
+++#endif
++ 	IOSecureBSDRoot(rootdevice);
++ 
++ 	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
++@@ -976,6 +1340,15 @@ bsd_init(void)
+  
+  		bsd_init_kprintf("calling devfs_kernel_mount\n");
+  		devfs_kernel_mount(mounthere);
+@@ -505,6 +889,16 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
+  	}
+  #endif /* DEVFS */
+  
++@@ -1076,6 +1449,9 @@ bsdinit_task(void)
++ 	bsd_init_kprintf("bsd_do_post - done");
++ 
++ 	load_init_program(p);
+++#if defined(__arm64__)
+++	loader_checkpoint(55);
+++#endif
++ 	lock_trace = 1;
++ }
++ 
+ diff --git a/bsd/kern/decmpfs.c b/bsd/kern/decmpfs.c
+ index 95192dd62449..b00da803b5b4 100644
+ --- a/bsd/kern/decmpfs.c
+@@ -3246,7 +3640,93 @@ index bec97fbf7243..203e1f48783f 100644
+  #endif
+  #endif
+  
+-@@ -721,6 +722,9 @@ kernel_bootstrap_thread(void)
++@@ -419,6 +420,10 @@ kernel_startup_initialize_upto(startup_subsystem_id_t upto)
++ 	startup_phase = upto;
++ }
++ 
+++#if defined(__arm64__)
+++extern void loader_checkpoint(uint64_t n);
+++#endif
+++
++ void
++ kernel_bootstrap(void)
++ {
++@@ -432,6 +437,9 @@ kernel_bootstrap(void)
++ 
++ 	kernel_bootstrap_log("vm_mem_bootstrap");
++ 	vm_mem_bootstrap();
+++#if defined(__arm64__)
+++	loader_checkpoint(22);
+++#endif
++ 
++ 	machine_info.memory_size = (uint32_t)mem_size;
++ #if XNU_TARGET_OS_OSX
++@@ -482,6 +490,9 @@ kernel_bootstrap(void)
++ 
++ 	kernel_bootstrap_log("sched_init");
++ 	sched_init();
+++#if defined(__arm64__)
+++	loader_checkpoint(23);
+++#endif
++ 
++ #if CONFIG_MACF
++ 	kernel_bootstrap_log("mac_policy_init");
++@@ -508,6 +519,9 @@ kernel_bootstrap(void)
++ 
++ 	kernel_bootstrap_log("clock_init");
++ 	clock_init();
+++#if defined(__arm64__)
+++	loader_checkpoint(24);
+++#endif
++ 
++ 	/*
++ 	 *	Initialize the IPC, task, and thread subsystems.
++@@ -573,6 +587,9 @@ kernel_bootstrap(void)
++ 	thread_set_thread_name(thread, "kernel_bootstrap_thread");
++ 
++ 	thread_deallocate(thread);
+++#if defined(__arm64__)
+++	loader_checkpoint(25);
+++#endif
++ 
++ 	kernel_bootstrap_log("load_context - done");
++ 	load_context(thread);
++@@ -603,6 +620,9 @@ kernel_bootstrap_thread(void)
++ 	 * Create the idle processor thread.
++ 	 */
++ 	idle_thread_create(processor);
+++#if defined(__arm64__)
+++	loader_checkpoint(26);
+++#endif
++ 
++ 	/*
++ 	 * N.B. Do not stick anything else
++@@ -612,6 +632,9 @@ kernel_bootstrap_thread(void)
++ 	 */
++ 	kernel_bootstrap_thread_log("sched_startup");
++ 	sched_startup();
+++#if defined(__arm64__)
+++	loader_checkpoint(27);
+++#endif
++ 
++ 	/*
++ 	 * Thread lifecycle maintenance (teardown, stack allocation)
++@@ -700,8 +723,14 @@ kernel_bootstrap_thread(void)
++ #if SCHED_HYGIENE_DEBUG
++ 	// Reset interrupts masked timeout before we enable interrupts
++ 	ml_spin_debug_clear_self();
+++#endif
+++#if defined(__arm64__)
+++	loader_checkpoint(28);
++ #endif
++ 	(void) spllo();         /* Allow interruptions */
+++#if defined(__arm64__)
+++	loader_checkpoint(29);
+++#endif
++ 
++ 	/*
++ 	 * This will start displaying progress to the user, start as early as possible
++@@ -721,6 +750,9 @@ kernel_bootstrap_thread(void)
+  	kernel_bootstrap_log("vnguard_policy_init");
+  	vnguard_policy_init();
+  #endif
+@@ -3256,6 +3736,26 @@ index bec97fbf7243..203e1f48783f 100644
+  #endif
+  
+  #if CONFIG_DTRACE
++@@ -754,6 +786,9 @@ kernel_bootstrap_thread(void)
++ 	 */
++ 	kernel_bootstrap_log("OSKextRemoveKextBootstrap");
++ 	OSKextRemoveKextBootstrap();
+++#if defined(__arm64__)
+++	loader_checkpoint(50);
+++#endif
++ 
++ 	/* No changes to kernel text and rodata beyond this point. */
++ 	kernel_bootstrap_log("machine_lockdown");
++@@ -786,6 +821,9 @@ kernel_bootstrap_thread(void)
++ 	/*
++ 	 *	Start the user bootstrap.
++ 	 */
+++#if defined(__arm64__)
+++	loader_checkpoint(51);
+++#endif
++ #ifdef  MACH_BSD
++ 	bsd_init();
++ #endif
+ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
+ index 384ef23fe0e1..d5ab6db0edbc 100644
+ --- a/osfmk/kern/thread.c
+diff --git a/xnuloader/efi.h b/xnuloader/efi.h
+index 2d35c83..3dc714e 100644
+--- a/xnuloader/efi.h
++++ b/xnuloader/efi.h
+@@ -17,6 +17,7 @@ typedef uint16_t char16;
+ #define EFI_ERROR_BIT        0x8000000000000000ULL
+ #define EFI_ERROR(s)         (((s) & EFI_ERROR_BIT) != 0)
+ #define EFI_BUFFER_TOO_SMALL (EFI_ERROR_BIT | 5)
++#define EFI_UNSUPPORTED      (EFI_ERROR_BIT | 3)
+ 
+ typedef struct {
+ 	uint32_t a; uint16_t b; uint16_t c; uint8_t d[8];
+diff --git a/xnuloader/firmware.h b/xnuloader/firmware.h
+new file mode 100644
+index 0000000..d506b20
+--- /dev/null
++++ b/xnuloader/firmware.h
+@@ -0,0 +1,136 @@
++/* Firmware-table identification only: never probe a possible MMIO address. */
++#ifndef XNULOADER_FIRMWARE_H
++#define XNULOADER_FIRMWARE_H
++
++#include "efi.h"
++
++static int
++firmware_bytes_equal(const uint8_t *a, const char *b, size_t n)
++{
++	for (size_t i = 0; i < n; i++) {
++		if (a[i] != (uint8_t)b[i]) return 0;
++	}
++	return 1;
++}
++
++static uint32_t
++firmware_be32(const uint8_t *p)
++{
++	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++}
++
++static int
++firmware_fdt_is_qemu(const uint8_t *p, size_t size)
++{
++	if (size < 40 || firmware_be32(p) != 0xd00dfeed) return 0;
++	size_t total = firmware_be32(p + 4), at = firmware_be32(p + 8), strings = firmware_be32(p + 12);
++	size_t strings_size = firmware_be32(p + 32), tree_size = firmware_be32(p + 36), reserve = firmware_be32(p + 16);
++	uint32_t version = firmware_be32(p + 20), last = firmware_be32(p + 24);
++	if (version < 17 || last > 17 || last > version || total < 40 || total > size || at < 40 || strings < 40 ||
++	    at > total || tree_size > total - at || strings > total || strings_size > total - strings ||
++	    tree_size < 16 || (at & 3) != 0 || reserve < 40 || (reserve & 7) != 0) return 0;
++	size_t end = at + tree_size, strings_end = strings + strings_size, reserve_end = reserve;
++	if (at < strings_end && strings < end) return 0;
++	for (;;) {
++		if (reserve_end > total || total - reserve_end < 16) return 0;
++		int zero = 1;
++		for (unsigned i = 0; i < 16; i++) if (p[reserve_end + i] != 0) zero = 0;
++		reserve_end += 16;
++		if (zero) break;
++	}
++	if ((reserve < end && at < reserve_end) || (reserve < strings_end && strings < reserve_end)) return 0;
++	unsigned depth = 0;
++	int root_seen = 0, root_closed = 0, compatible_seen = 0, found = 0;
++	while (end - at >= 4) {
++		uint32_t token = firmware_be32(p + at);
++		at += 4;
++		if (token == 4) continue;
++		if (token == 1) {
++			if (root_closed) return 0;
++			size_t stop = at;
++			while (stop < end && p[stop] != 0) stop++;
++			if (stop == end || (depth == 0 && (root_seen || stop != at))) return 0;
++			size_t padded = (stop - at + 1 + 3) & ~(size_t)3;
++			if (padded > end - at) return 0;
++			at += padded;
++			depth++; root_seen = 1;
++			continue;
++		}
++		if (token == 2) {
++			if (depth == 0) return 0;
++			if (--depth == 0) root_closed = 1;
++			continue;
++		}
++		if (token == 9) return root_seen && root_closed && depth == 0 && at == end && compatible_seen && found;
++		if (token != 3 || depth == 0 || end - at < 8) return 0;
++		size_t length = firmware_be32(p + at), name = firmware_be32(p + at + 4);
++		at += 8;
++		if (length > end - at || name >= strings_size) return 0;
++		size_t name_end = strings + name;
++		while (name_end < strings_end && p[name_end] != 0) name_end++;
++		if (name_end == strings_end || name_end == strings + name || length > (size_t)-1 - 3) return 0;
++		size_t padded = (length + 3) & ~(size_t)3;
++		if (padded > end - at) return 0;
++		if (depth == 1 && name_end - strings - name == sizeof("compatible") - 1 &&
++		    firmware_bytes_equal(p + strings + name, "compatible", sizeof("compatible") - 1)) {
++			if (compatible_seen) return 0;
++			compatible_seen = 1;
++			for (size_t start = 0; start < length;) {
++				size_t stop = start;
++				while (stop < length && p[at + stop] != 0) stop++;
++				if (stop == length) return 0;
++				if (stop - start == sizeof("linux,dummy-virt") - 1 &&
++				    firmware_bytes_equal(p + at + start, "linux,dummy-virt", stop - start)) found = 1;
++				start = stop + 1;
++			}
++		}
++		at += padded;
++	}
++	return 0;
++}
++
++static int
++firmware_acpi_is_qemu(const uint8_t *p, size_t size)
++{
++	if (size < 20 || !firmware_bytes_equal(p, "RSD PTR ", 8) || !firmware_bytes_equal(p + 9, "BOCHS ", 6)) return 0;
++	uint8_t sum = 0;
++	for (unsigned i = 0; i < 20; i++) sum = (uint8_t)(sum + p[i]);
++	if (sum != 0 || p[15] == 1) return 0;
++	if (p[15] >= 2) {
++		if (size < 36) return 0;
++		size_t length = (uint32_t)p[20] | (uint32_t)p[21] << 8 | (uint32_t)p[22] << 16 | (uint32_t)p[23] << 24;
++		if (length < 36 || length > size || length > 4096) return 0;
++		sum = 0;
++		for (size_t i = 0; i < length; i++) sum = (uint8_t)(sum + p[i]);
++		if (sum != 0) return 0;
++	}
++	return 1;
++}
++
++static int
++firmware_is_qemu(const efi_system_table *st)
++{
++	static const efi_guid fdt = { 0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 } };
++	static const efi_guid acpi2 = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
++	static const efi_guid acpi1 = { 0xeb9d2d30, 0x2d88, 0x11d3, { 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d } };
++	for (uint64_t i = 0; st->tables != NULL && i < st->nr_tables && i < 128; i++) {
++		const efi_guid *g = &st->tables[i].guid;
++		const uint8_t *p = st->tables[i].table;
++		if (p == NULL) continue;
++		if (firmware_bytes_equal((const uint8_t *)g, (const char *)&fdt, sizeof(fdt))) {
++			/* UEFI owns the table pointer; reject oversized declarations before walking its contents. */
++			uint32_t size = firmware_be32(p + 4);
++			if (size <= 0x1000000 && firmware_fdt_is_qemu(p, size)) return 1;
++		} else {
++			int is_acpi2 = firmware_bytes_equal((const uint8_t *)g, (const char *)&acpi2, sizeof(acpi2));
++			if (!is_acpi2 && !firmware_bytes_equal((const uint8_t *)g, (const char *)&acpi1, sizeof(acpi1))) continue;
++			if (is_acpi2 && p[15] < 2) continue;
++			size_t size = 20;
++			if (p[15] >= 2) size = (uint32_t)p[20] | (uint32_t)p[21] << 8 | (uint32_t)p[22] << 16 | (uint32_t)p[23] << 24;
++			if (size <= 4096 && firmware_acpi_is_qemu(p, size)) return 1;
++		}
++	}
++	return 0;
++}
++
++#endif
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+index 422f9d3..a2d8dcc 100644
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -10,12 +10,15 @@
+  *   - exits boot services, turns the MMU off and jumps to the kernel entry
+  */
+ #include "efi.h"
++#include "firmware.h"
+ #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
+ 
+ /* ------------------------------------------------------------------------ */
+ /* Fixed conventions shared with the boot shim, the packer and the kernel   */
+ 
++#ifndef PAYLOAD_BASE
+ #define PAYLOAD_BASE        0xF0000000ULL
++#endif
+ #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
+ 
+ struct payload_header { uint32_t magic; uint32_t size; };
+@@ -39,7 +42,9 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+ #define PANIC_LOG_SIZE      0x80000u
+ #define NVRAM_BANK_SIZE     0x2000u
+ #define PANIC_LOG_BASE      (PAYLOAD_BASE + PAYLOAD_MAX_SIZE - 0x100000ULL)
++#ifndef PAYLOAD_MAX_SIZE
+ #define PAYLOAD_MAX_SIZE    0x04000000ULL         /* RAM reserved for the payload in the UEFI memory map */
++#endif
+ 
+ /* ------------------------------------------------------------------------ */
+ /* XNU structures (pexpert/pexpert/arm64/boot.h, mach-o/loader.h)           */
+@@ -176,6 +181,11 @@ static int screen_quiet;
+  */
+ static int screen_quiet_before_run;
+ 
++#ifndef THOR_BRINGUP
++static int thor_con;            /* thor: the loader's own large-font console in the framebuffer, for a camera */
++static void thor_con_putc(char c);
++#endif
++
+ static void
+ put_char(char c)
+ {
+@@ -184,6 +194,12 @@ put_char(char c)
+ 	if (log_len < sizeof(log_buf) - 1) {
+ 		log_buf[log_len++] = c;
+ 	}
++#ifndef THOR_BRINGUP
++	if (thor_con) {
++		thor_con_putc(c);       /* every line, quiet or not; not to ConOut as well (its small text would overlap) */
++		return;
++	}
++#endif
+ 	if (ST->con_out != NULL && !screen_quiet) {
+ 		if (c == '\n') {
+ 			w[0] = '\r', w[1] = '\n';
+@@ -264,6 +280,10 @@ clean_dcache(uint64_t start, uint64_t end)
+ static efi_block_io *
+ find_log_partition(void)
+ {
++#if defined(THOR_BRINGUP) || defined(NO_LOG_PARTITION)
++	/* This build must never access persistent storage, even if a protocol appears. */
++	return NULL;
++#endif
+ 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+ 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+ 	static const char16 want[] = LOG_PARTITION;
+@@ -343,18 +363,36 @@ static int hc_list_is_uefis(void);
+ static int hc_log_skips;                /* logs not written this run (said twice at most) */
+ static void hc_print_state(const char *when);
+ static void hc_take_back(const char *when);
++#ifndef THOR_BRINGUP
++static void thor_usb_restart(void);
++static int thor_platform(void);
++#endif
++
++static const char *last_klog;      /* the last run's kernel log, for "oem log" after it (it stays in the window) */
++static uint64_t last_klog_len;
+ 
+ static void
+ write_logs(const char *klog, uint64_t klog_len)
+ {
+ 	efi_block_io *bio = find_log_partition();
+ 
++	last_klog = klog;
++	last_klog_len = klog_len;
+ 	compose_logs(klog, klog_len);
+ 	if (bio == NULL) {
+ 		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
+ 		if (klog != NULL) {
+ 			print("\n== KERNEL LOG ==\n");
+-			for (uint64_t i = 0; i < klog_len; i++) {
++			uint64_t i = 0;
++#ifndef THOR_BRINGUP
++			/* thor: only the tail on the panel; the whole log goes to the host ("oem log"), and the loader's
++			 * own 32 KB log must keep room for what follows the run */
++			if (thor_platform() && klog_len > 3000) {
++				i = klog_len - 3000;
++				print("(the last 3000 of %d bytes)\n", klog_len);
++			}
++#endif
++			for (; i < klog_len; i++) {
+ 				put_char(klog[i]);
+ 			}
+ 			print("\n== END OF LOG ==\n");
+@@ -554,6 +592,7 @@ struct platform {
+ 	const char *name;
+ 	uint64_t io_base, io_size;       /* one window covering the SoC peripherals */
+ 	uint64_t gic_dist, gic_redist;   /* GICv3 */
++	uint64_t gic_redist_size, gic_redist_stride;
+ 	uint64_t uart;                   /* PL011, 0 if none */
+ 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */
+ 	int log_other_cpu;               /* keep notes in the log partition while a kernel starts on another core */
+@@ -561,11 +600,14 @@ struct platform {
+ 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
+ 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
+ 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
++	uint64_t timer_freq_fallback;    /* DT frequency when firmware leaves CNTFRQ at zero */
+ };
+ 
+ static const struct platform platform_qemu_virt = {
+ 	.name = "qemu-virt", .io_base = 0x08000000, .io_size = 0x08000000,
+-	.gic_dist = 0x08000000, .gic_redist = 0x080A0000, .uart = 0x09000000, .psci_hvc = 1,
++	.gic_dist = 0x08000000, .gic_redist = 0x080A0000,
++	.gic_redist_size = 0x100000, .gic_redist_stride = 0x20000,
++	.uart = 0x09000000, .psci_hvc = 1,
+ 	.cores = 8, .core_shift = 0,
+ 	/*
+ 	 * QEMU's emulated cores stop each other all the time (every flush of a page from all the
+@@ -578,7 +620,9 @@ static const struct platform platform_qemu_virt = {
+ static const struct platform platform_redwood = {
+ 	/* io_base must be non-zero: XNU treats a zero SoC base as "no SoC" and skips clock setup. */
+ 	.name = "redwood", .io_base = 0x00400000, .io_size = 0x3FC00000,
+-	.gic_dist = 0x17A00000, .gic_redist = 0x17A60000, .uart = 0, .log_other_cpu = 1,
++	.gic_dist = 0x17A00000, .gic_redist = 0x17A60000,
++	.gic_redist_size = 0x100000, .gic_redist_stride = 0x20000,
++	.uart = 0, .log_other_cpu = 1,
+ 	.cores = 8, .core_shift = 8,
+ 	/*
+ 	 * Cores 0-3 are Cortex-A55s (1.8 GHz at most), 4-7 Cortex-A78s (2.4 GHz): a big one is about
+@@ -588,6 +632,22 @@ static const struct platform platform_redwood = {
+ 	.small_cores = 0x0f,
+ };
+ 
++#ifndef THOR_BRINGUP
++/*
++ * Xiaomi 12S Ultra (thor, SM8475) under its Silicium UEFI: the panel is the splash framebuffer ABL left at 0xB8000000
++ * (SimpleFbDxe, 1440x3200). GIC-600 numbers as the bring-up loader proved them on the phone. One core to begin with.
++ */
++static const struct platform platform_thor_uefi = {
++	.name = "thor", .io_base = 0x00400000, .io_size = 0x3FC00000,
++	.gic_dist = 0x17100000, .gic_redist = 0x17180000,
++	.gic_redist_size = 0x200000, .gic_redist_stride = 0x40000,
++	.uart = 0, .psci_hvc = 0,
++	.cores = 8, .core_shift = 8,
++	.small_cores = 0x0f,
++	.timer_freq_fallback = 19200000,
++};
++#endif
++
+ /* ------------------------------------------------------------------------ */
+ 
+ static void
+@@ -620,20 +680,24 @@ enum {
+ 	CTX_X18, CTX_X19, /* ... x30 */
+ 	CTX_LOG_PA = CTX_X19 + 12, CTX_LOG_LEN, CTX_REASON, CTX_ESR, CTX_ELR, CTX_FAR, CTX_LR, CTX_KSP,
+ 	CTX_TPIDR_EL1, CTX_TPIDR_EL0, CTX_TPIDRRO_EL0, CTX_SP_EL0, CTX_CONTEXTIDR, CTX_MDSCR, CTX_FPCR, CTX_FPSR,
+-	CTX_ICC_PMR, CTX_ICC_IGRPEN1, CTX_ICC_BPR1, CTX_COUNT
++	CTX_ICC_PMR, CTX_ICC_IGRPEN1, CTX_ICC_BPR1, CTX_TTBR1, CTX_SP_EL1,
++	CTX_D8, CTX_D9, CTX_D10, CTX_D11, CTX_D12, CTX_D13, CTX_D14, CTX_D15, CTX_COUNT
+ };
++_Static_assert(CTX_TTBR1 * 8 == 368 && CTX_SP_EL1 * 8 == 376 && CTX_D8 * 8 == 384, "return context assembly offset drift");
+ uint64_t loader_ctx[CTX_COUNT];
+ int loader_save_ctx(void);
+ void loader_return_stub(void);
+ 
+ __asm__ (
+         ".text\n"
++        ".arch_extension fp\n"
+         ".balign 64\n"
+         ".globl loader_save_ctx\n"
+         "loader_save_ctx:\n"
+         "  adrp x10, loader_ctx\n"
+         "  add  x10, x10, :lo12:loader_ctx\n"
+         "  mrs x9, ttbr0_el1\n   str x9, [x10, #0]\n"
++        "  mrs x9, ttbr1_el1\n   str x9, [x10, #368]\n"
+         "  mrs x9, tcr_el1\n     str x9, [x10, #8]\n"
+         "  mrs x9, mair_el1\n    str x9, [x10, #16]\n"
+         "  mrs x9, sctlr_el1\n   str x9, [x10, #24]\n"
+@@ -642,6 +706,7 @@ __asm__ (
+         "  mov x9, sp\n          str x9, [x10, #48]\n"
+         "  mrs x9, spsel\n       str x9, [x10, #56]\n"
+         "  mrs x9, daif\n        str x9, [x10, #64]\n"
++        "  msr daifset, #0xf\n"
+         "  mrs x9, cntv_ctl_el0\n  str x9, [x10, #72]\n"
+         "  mrs x9, cntv_cval_el0\n str x9, [x10, #80]\n"
+         "  mrs x9, cntkctl_el1\n   str x9, [x10, #104]\n"
+@@ -661,7 +726,13 @@ __asm__ (
+         "  mrs x9, spsel\n"
+         "  cbz x9, 1f\n"                  /* SP_EL0 is only accessible while running on SP_EL1 */
+         "  mrs x9, sp_el0\n        str x9, [x10, #304]\n"
++        "  b 2f\n"
+         "1:\n"
++        /* SP_EL1 cannot be read directly at EL1; temporarily select it with IRQs masked. */
++        "  msr spsel, #1\n"
++        "  mov x9, sp\n          str x9, [x10, #376]\n"
++        "  msr spsel, #0\n"
++        "2:\n"
+         "  str x18, [x10, #112]\n"
+         "  stp x19, x20, [x10, #120]\n"
+         "  stp x21, x22, [x10, #136]\n"
+@@ -669,6 +740,18 @@ __asm__ (
+         "  stp x25, x26, [x10, #168]\n"
+         "  stp x27, x28, [x10, #184]\n"
+         "  stp x29, x30, [x10, #200]\n"
++        /* FP may be disabled by UEFI; enable only for the explicit ABI save. */
++        "  ldr x9, [x10, #40]\n"
++        "  orr x9, x9, #0x300000\n"
++        "  msr cpacr_el1, x9\n"
++        "  isb\n"
++        "  stp d8, d9, [x10, #384]\n"
++        "  stp d10, d11, [x10, #400]\n"
++        "  stp d12, d13, [x10, #416]\n"
++        "  stp d14, d15, [x10, #432]\n"
++        "  ldr x9, [x10, #40]\n  msr cpacr_el1, x9\n"
++        "  isb\n"
++        "  ldr x9, [x10, #64]\n  msr daif, x9\n"
+         "  mov x0, #0\n"
+         "  ret\n"
+         ".balign 64\n"
+@@ -689,26 +772,31 @@ __asm__ (
+         "  adrp x10, loader_ctx\n"
+         "  add  x10, x10, :lo12:loader_ctx\n"
+         "  ldr x9, [x10, #0]\n   msr ttbr0_el1, x9\n"
++        "  ldr x9, [x10, #368]\n msr ttbr1_el1, x9\n"
+         "  ldr x9, [x10, #8]\n   msr tcr_el1, x9\n"
+         "  ldr x9, [x10, #16]\n  msr mair_el1, x9\n"
+         "  ldr x9, [x10, #32]\n  msr vbar_el1, x9\n"
+-        "  ldr x9, [x10, #40]\n  msr cpacr_el1, x9\n"
++        "  ldr x9, [x10, #40]\n"
++        "  orr x9, x9, #0x300000\n"
++        "  msr cpacr_el1, x9\n"
+         "  isb\n"
+         "  tlbi vmalle1\n"
+         "  dsb sy\n"
+         "  ic iallu\n"
+         "  isb\n"
+-        "  ldr x9, [x10, #24]\n  msr sctlr_el1, x9\n"
+-        "  isb\n"
+         "  ldr x9, [x10, #56]\n"
+         "  cbz x9, 1f\n"
+         "  msr spsel, #1\n"
+         "  ldr x9, [x10, #304]\n msr sp_el0, x9\n"
+         "  b 2f\n"
+         "1:\n"
++        "  msr spsel, #1\n"
++        "  ldr x9, [x10, #376]\n mov sp, x9\n"
+         "  msr spsel, #0\n"
+         "2:\n"
+         "  ldr x9, [x10, #48]\n  mov sp, x9\n"
++        "  ldr x9, [x10, #24]\n  msr sctlr_el1, x9\n"
++        "  isb\n"
+         "  ldr x9, [x10, #280]\n msr tpidr_el1, x9\n"
+         "  ldr x9, [x10, #288]\n msr tpidr_el0, x9\n"
+         "  ldr x9, [x10, #296]\n msr tpidrro_el0, x9\n"
+@@ -729,6 +817,12 @@ __asm__ (
+         "  ldp x25, x26, [x10, #168]\n"
+         "  ldp x27, x28, [x10, #184]\n"
+         "  ldp x29, x30, [x10, #200]\n"
++        "  ldp d8, d9, [x10, #384]\n"
++        "  ldp d10, d11, [x10, #400]\n"
++        "  ldp d12, d13, [x10, #416]\n"
++        "  ldp d14, d15, [x10, #432]\n"
++        "  ldr x9, [x10, #40]\n  msr cpacr_el1, x9\n"
++        "  isb\n"
+         "  stp x0, x1, [x10, #216]\n"   /* kernel log PA and length, stored with caches on */
+         "  stp x2, x3, [x10, #232]\n"   /* reason, ESR */
+         "  stp x4, x5, [x10, #248]\n"   /* ELR, FAR */
+@@ -736,19 +830,33 @@ __asm__ (
+         "  ldr x9, [x10, #64]\n  msr daif, x9\n"
+         "  mov x0, #1\n"
+         "  ret\n"
++        ".arch_extension nofp\n"
+         );
+ 
+ __attribute__((noreturn)) static void
+ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
+ {
++#ifdef THOR_BRINGUP
++	uint64_t active_sp;
++	__asm__ volatile ("mov %0, sp" : "=r" (active_sp));
++	if (active_sp < THOR_STACK_BASE || active_sp >= THOR_STACK_END) {
++		ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
++		for (;;) __asm__ volatile ("wfe");
++	}
++#endif
+ 	__asm__ volatile (
+                 "msr daifset, #0xf\n"
+                 /* Last thing before the MMU goes off: write this stack back to RAM
+                  * (dirty cache lines do not survive, and we come back to this frame). */
+                 "mov x2, sp\n"
++#ifdef THOR_BRINGUP
++                "bic x2, x2, #63\n"
++                "mov x3, %2\n"
++#else
+                 "sub x2, x2, #0x400\n"
+                 "bic x2, x2, #63\n"
+                 "add x3, x2, #0x4000\n"
++#endif
+                 "1: dc cvac, x2\n"
+                 "add x2, x2, #64\n"
+                 "cmp x2, x3\n"
+@@ -765,7 +873,11 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
+                 "isb\n"
+                 "mov x0, %1\n"
+                 "br %0\n"
+-                : : "r" (entry), "r" (boot_args_pa) : "x0", "x2", "x3");
++                : : "r" (entry), "r" (boot_args_pa)
++#ifdef THOR_BRINGUP
++                    , "r" ((uint64_t)THOR_STACK_END)
++#endif
++                : "x0", "x2", "x3", "memory");
+ 	__builtin_unreachable();
+ }
+ 
+@@ -1424,6 +1536,7 @@ ufs_dump_super(efi_block_io *bio)
+ static void
+ ufs_survey(void)
+ {
++	if (!hc_list_is_uefis()) return;
+ 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+ 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+ 	efi_handle *handles;
+@@ -1706,6 +1819,7 @@ static int hc_requested;                /* ufs_native= on the command line */
+ static int hc_known;                    /* UEFI's list address is kept here: check it, put it back */
+ static uint32_t hc_uefi_lo, hc_uefi_hi;
+ static int hc_refused_reads;
++static int hc_recovery_failed;          /* latched: no firmware I/O after an unsafe restore */
+ 
+ static inline uint32_t
+ hc_rd(uint32_t off)
+@@ -1731,8 +1845,9 @@ hc_ms_since(uint64_t then)
+ static int
+ hc_list_is_uefis(void)
+ {
+-	return !hc_known || (hc_rd(HC_UTRLBA) == hc_uefi_lo && hc_rd(HC_UTRLBAU) == hc_uefi_hi &&
+-	       (hc_rd(HC_UTRLRSR) & 1) != 0);
++	return !hc_known || (!hc_recovery_failed && hc_rd(HC_UTRLBA) == hc_uefi_lo && hc_rd(HC_UTRLBAU) == hc_uefi_hi &&
++	       (hc_rd(HC_UTRLRSR) & 1) != 0 && hc_rd(HC_UTRLDBR) == 0 && hc_rd(HC_UTMRLDBR) == 0 &&
++	       (hc_rd(HC_HCE) & 1));
+ }
+ 
+ static void
+@@ -1756,20 +1871,27 @@ hc_take_back(const char *when)
+ 	uint32_t lo, hi, rsr, db;
+ 	uint64_t t;
+ 
+-	if (!hc_known) {
++	if (!hc_known || hc_recovery_failed) {
+ 		return;
+ 	}
+ 	lo = hc_rd(HC_UTRLBA);
+ 	hi = hc_rd(HC_UTRLBAU);
+ 	rsr = hc_rd(HC_UTRLRSR);
+ 	db = hc_rd(HC_UTRLDBR);
+-	if (lo == hc_uefi_lo && hi == hc_uefi_hi && (rsr & 1)) {
++	if (lo == hc_uefi_lo && hi == hc_uefi_hi && (rsr & 1) && db == 0 &&
++	    hc_rd(HC_UTMRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
+ 		print("ufs: %s: UEFI's transfer list is in the controller (%x), running, doorbell %x\n", when, (uint64_t)lo,
+ 		    (uint64_t)db);
+ 		return;
+ 	}
+ 	print("ufs: %s: the controller has list %x:%x (run %x, doorbell %x), not UEFI's %x:%x: taking it back\n", when,
+ 	    (uint64_t)hi, (uint64_t)lo, (uint64_t)rsr, (uint64_t)db, (uint64_t)hc_uefi_hi, (uint64_t)hc_uefi_lo);
++	/* A foreign/old list must never be cleared or stopped as if every slot belonged to us. */
++	if (((uint64_t)hi << 32 | lo) != (uint64_t)(uintptr_t)hc_area ||
++	    hc_rd(HC_UTMRLDBR) != 0 || !(hc_rd(HC_HCE) & 1)) {
++		hc_recovery_failed = 1;
++		return;
++	}
+ 	block_shared.loader_native.take_back = 1;
+ 	clean_dcache((uint64_t)(uintptr_t)&block_shared.loader_native,
+ 	    (uint64_t)(uintptr_t)&block_shared.loader_native + sizeof(block_shared.loader_native));
+@@ -1777,9 +1899,14 @@ hc_take_back(const char *when)
+ 	}
+ 	for (t = READ_SYSREG(CNTVCT_EL0); (db = hc_rd(HC_UTRLDBR)) != 0 && hc_ms_since(t) < 1000;) {
+ 	}
++	if (((uint64_t)hc_rd(HC_UTRLBAU) << 32 | hc_rd(HC_UTRLBA)) != (uint64_t)(uintptr_t)hc_area ||
++	    hc_rd(HC_UTMRLDBR) != 0 || !(hc_rd(HC_HCE) & 1)) {
++		hc_recovery_failed = 1;
++		return;
++	}
+ 	if (db != 0) {
+ 		print("ufs: %s: doorbell %x still set after 1 s\n", when, (uint64_t)db);
+-		if (hc_rd(HC_UTRLBA) != hc_uefi_lo || hc_rd(HC_UTRLBAU) != hc_uefi_hi) {
++		if (((uint64_t)hc_rd(HC_UTRLBAU) << 32 | hc_rd(HC_UTRLBA)) == (uint64_t)(uintptr_t)hc_area) {
+ 			print("ufs: %s: clearing the kernel's slots (UTRLCLR)\n", when);
+ 			hc_wr(HC_UTRLCLR, 0);
+ 			for (t = READ_SYSREG(CNTVCT_EL0); (db = hc_rd(HC_UTRLDBR)) != 0 && hc_ms_since(t) < 1000;) {
+@@ -1787,20 +1914,26 @@ hc_take_back(const char *when)
+ 			print("ufs: %s: doorbell %x after the clear\n", when, (uint64_t)db);
+ 		}
+ 	}
+-	/* the completion notifications the kernel's requests left (it says what there was when its list went in) */
++	if (hc_rd(HC_UTRLDBR) != 0 || hc_rd(HC_UTMRLDBR) != 0 ||
++	    ((uint64_t)hc_rd(HC_UTRLBAU) << 32 | hc_rd(HC_UTRLBA)) != (uint64_t)(uintptr_t)hc_area) {
++		hc_recovery_failed = 1;
++		return;
++	}
++	hc_wr(HC_UTRLRSR, 0);
++	for (t = READ_SYSREG(CNTVCT_EL0); (hc_rd(HC_UTRLRSR) & 1) && hc_ms_since(t) < 100;) {
++	}
++	if ((hc_rd(HC_UTRLRSR) & 1) || hc_rd(HC_UTRLDBR) != 0 || hc_rd(HC_UTMRLDBR) != 0 ||
++	    !(hc_rd(HC_HCE) & 1) ||
++	    ((uint64_t)hc_rd(HC_UTRLBAU) << 32 | hc_rd(HC_UTRLBA)) != (uint64_t)(uintptr_t)hc_area) {
++		hc_recovery_failed = 1;
++		return;
++	}
++	/* Only a stopped, idle, owned list may have its completions acknowledged and base replaced. */
+ 	flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
+ 	    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
+ 	if (block_shared.kernel_native.switched_in != 0) {
+ 		uint32_t cnr = hc_rd(HC_UTRLCNR), ours = cnr & ~block_shared.kernel_native.cnr_at_switch;
+-
+-		if (ours != 0) {
+-			hc_wr(HC_UTRLCNR, ours);
+-		}
+-		print("ufs: %s: completion %x, at the kernel's switch %x: cleared %x, now %x\n", when, (uint64_t)cnr,
+-		    (uint64_t)block_shared.kernel_native.cnr_at_switch, (uint64_t)ours, (uint64_t)hc_rd(HC_UTRLCNR));
+-	}
+-	hc_wr(HC_UTRLRSR, 0);
+-	for (t = READ_SYSREG(CNTVCT_EL0); (hc_rd(HC_UTRLRSR) & 1) && hc_ms_since(t) < 100;) {
++		if (ours != 0) hc_wr(HC_UTRLCNR, ours);
+ 	}
+ 	hc_wr(HC_UTRLBA, hc_uefi_lo);
+ 	hc_wr(HC_UTRLBAU, hc_uefi_hi);
+@@ -1808,6 +1941,7 @@ hc_take_back(const char *when)
+ 	for (t = READ_SYSREG(CNTVCT_EL0); hc_ms_since(t) < 50;) {
+ 	}
+ 	hc_print_state(when);
++	if (!hc_list_is_uefis()) hc_recovery_failed = 1;
+ 	print("ufs: %s: UEFI's list %s\n", when, hc_list_is_uefis() ? "put back" : "NOT PUT BACK: the storage is not used");
+ }
+ 
+@@ -1820,8 +1954,9 @@ hc_init(void)
+ {
+ 	uint32_t lo, hi, area = (uint32_t)(uintptr_t)hc_area;
+ 
++	if (hc_recovery_failed) return 0;
+ 	if (!hc_requested) {
+-		return 0;
++		return 1;   /* native controller use is opt-in; ordinary firmware I/O is unchanged */
+ 	}
+ 	lo = hc_rd(HC_UTRLBA);
+ 	hi = hc_rd(HC_UTRLBAU);
+@@ -1842,10 +1977,9 @@ hc_init(void)
+ 		if (hi == 0 && lo == area) {
+ 			hc_take_back("before the run");
+ 		} else {
+-			print("ufs: UEFI's list moved from %x:%x to %x:%x: that is UEFI's now\n", (uint64_t)hc_uefi_hi,
+-			    (uint64_t)hc_uefi_lo, (uint64_t)hi, (uint64_t)lo);
+-			hc_uefi_lo = lo;
+-			hc_uefi_hi = hi;
++			print("ufs: UEFI's list moved unexpectedly: storage left off\n");
++			hc_recovery_failed = 1;
++			return 0;
+ 		}
+ 	}
+ 	return hc_list_is_uefis();
+@@ -1911,6 +2045,7 @@ block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const s
+ static void
+ block_start(void)
+ {
++	if (!hc_list_is_uefis()) return;
+ 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+ 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+ 	efi_handle *handles;
+@@ -2060,6 +2195,7 @@ block_start(void)
+ static void
+ block_io2_probe(efi_handle h, efi_block_io *bio)
+ {
++	if (!hc_list_is_uefis()) return;
+ 	static const efi_guid blk2_guid = EFI_BLOCK_IO2_GUID;
+ 	efi_status (EFIAPI *create_event)(uint32_t, uint64_t, void *, void *, void **) =
+ 	    (efi_status (EFIAPI *)(uint32_t, uint64_t, void *, void *, void **))BS->create_event;
+@@ -2503,7 +2639,11 @@ wdt_arm(void)
+ {
+ 	uint64_t ctl = 0, since = 0;
+ 
+-	if (PLAT != &platform_redwood) {
++	if (PLAT != &platform_redwood
++#ifndef THOR_BRINGUP
++	    && PLAT != &platform_thor_uefi /* thor: the same hypervisor watchdog; its UEFI arms it in SEC */
++#endif
++	    ) {
+ 		return; /* SMC is not routed anywhere useful on QEMU virt */
+ 	}
+ 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
+@@ -2520,9 +2660,20 @@ wdt_arm(void)
+ 
+ extern char __ImageBase;
+ 
++#ifndef THOR_BRINGUP
++static void thor_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
++#endif
++
+ static void EFIAPI
+ exception_handler(int64_t type, uint64_t *ctx)
+ {
++#ifndef THOR_BRINGUP
++	/* thor: a camera watches the panel; make a fault visible (red band) and let its line reach the screen */
++	if (PLAT == &platform_thor_uefi) {
++		thor_fill(0, 2820, 1000, 300, type == 3 ? 0x00FF00FF : 0x00FF0000); /* thor: 1440x3200 */
++		screen_quiet = 0;
++	}
++#endif
+ 	print("\nUEFI EXCEPTION type=%d elr=%x esr=%x far=%x lr=%x sp=%x spsr=%x\n", (uint64_t)type, ctx[EXC_CTX_ELR],
+ 	    ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], ctx[EXC_CTX_LR], ctx[EXC_CTX_SP], ctx[EXC_CTX_SPSR]);
+ 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
+@@ -2707,6 +2858,489 @@ static struct {
+ 	uint64_t base;
+ 	uint32_t width, height, stride;
+ } SCREEN;
++
++#ifndef THOR_BRINGUP
++/* thor bring-up: paint a block straight into the framebuffer (32 bpp, 0x00RRGGBB), for the camera on the panel */
++static void
++thor_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb)
++{
++	if (SCREEN.base == 0 || x + w > SCREEN.width || y + h > SCREEN.height) {
++		return;
++	}
++	for (uint32_t r = y; r < y + h; r++) {
++		volatile uint32_t *row = (volatile uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)r * SCREEN.stride);
++		for (uint32_t c = x; c < x + w; c++) {
++			row[c] = rgb;
++		}
++	}
++}
++#endif
++
++#ifndef THOR_BRINGUP
++/* Silicium's FrameBufferSerialPortLib font (AOSP, 5x12, ASCII 32..127; row r = bits 5r..5r+4, bit 0 leftmost) at 3x:
++ * the size of the firmware's own DEBUG text, which the camera on the panel reads reliably. */
++static const uint64_t thor_font[96] = {
++	0x0000000000000000, 0x0842108000020084, 0x0005294000000000, 0x15F528000000295F,
++	0x1C52F88000023E94, 0x088556400004D542, 0x04528800000B2725, 0x0002108000000000,
++	0x0421108800821042, 0x1084108200221108, 0x0957548000000000, 0x3E42000000000084,
++	0x0000000000223000, 0x3E00000000000000, 0x0000000000471000, 0x0884420000008442,
++	0x2318A88000022A31, 0x08429880000F9084, 0x1108C5C0000F8444, 0x1C4443E000074610,
++	0x14A62100000423E9, 0x26D087E000074610, 0x1E10C5C000074631, 0x088443E000010844,
++	0x1D18C5C000074631, 0x3D18C5C000074610, 0x08E2000000471000, 0x08E2000000223000,
++	0x0222220000082082, 0x01F00000000003E0, 0x2082082000008888, 0x1108C5C000020084,
++	0x2B98C5C0000F05B5, 0x2318A8800008C63F, 0x1D2949E00007CA52, 0x0210C5C000074421,
++	0x252949E00007CA52, 0x1E1087E0000F8421, 0x1E1087E000008421, 0x0210C5C000074639,
++	0x3F18C6200008C631, 0x084211C000071084, 0x1084238000032508, 0x0654C6200008C525,
++	0x02108420000F8421, 0x2B5DC6200008C631, 0x2B59CE200008C739, 0x2318C5C000074631,
++	0x1F18C5E000008421, 0x2318C5C001075631, 0x1F18C5E00008C525, 0x1C10C5C000074610,
++	0x084213E000021084, 0x2318C62000074631, 0x1518C6200002114A, 0x2B18C620000556B5,
++	0x08A546200008C54A, 0x08A5462000021084, 0x088443E0000F8442, 0x0421084E00E10842,
++	0x0821042000084108, 0x1084210E00E42108, 0x0008A88000000000, 0x0000000001F00000,
++	0x0000010400000000, 0x20E00000000B663E, 0x22F084200007C631, 0x22E0000000074421,
++	0x23E84200000F4631, 0x22E000000007443F, 0x1E21498000010842, 0x22E000001D187A31,
++	0x26D084200008C631, 0x0860100000071084, 0x10C020000C94A108, 0x0A9084200008A4A3,
++	0x084210C000071084, 0x2AB000000008D6B5, 0x26D000000008C631, 0x22E0000000074631,
++	0x22F000000210BE31, 0x23E0000021087A31, 0x26D0000000008421, 0x22E0000000074506,
++	0x04F1080000064842, 0x23100000000B6631, 0x2310000000022951, 0x23100000000556B5,
++	0x151000000008A884, 0x231000001D185B31, 0x11F00000000F8444, 0x0642109801821084,
++	0x0842108000021084, 0x3042108300321084, 0x0004D64000000000, 0x0000000000000000,
++};
++#define THOR_CON_SCALE  3u
++#define THOR_CON_BOTTOM 400u    /* the bottom of the panel is left to the status blocks */
++static uint32_t thor_col, thor_row;
++
++static void
++thor_con_putc(char c)
++{
++	const uint32_t cw = 6 * THOR_CON_SCALE, chh = 12 * THOR_CON_SCALE;
++	uint32_t cols, rows;
++
++	if (SCREEN.base == 0 || SCREEN.height <= THOR_CON_BOTTOM || c == '\r') {
++		return;
++	}
++	cols = SCREEN.width / cw;
++	rows = (SCREEN.height - THOR_CON_BOTTOM) / chh;
++	if (c == '\n' || thor_col >= cols) {
++		thor_col = 0;
++		thor_row++;
++	}
++	if (thor_row >= rows) {         /* full: start again at the top of a cleared text area */
++		thor_fill(0, 0, SCREEN.width, rows * chh, 0);
++		thor_row = 0;
++	}
++	if (c == '\n') {
++		return;
++	}
++	uint64_t g = thor_font[(c >= 32 && c < 127) ? c - 32 : '?' - 32];
++	uint32_t x0 = thor_col * cw, y0 = thor_row * chh;
++	for (uint32_t r = 0; r < 12; r++) {
++		uint32_t bits = ((r < 6 ? (uint32_t)(g >> 32) : (uint32_t)g) >> (5 * (r % 6))) & 0x1F;
++		for (uint32_t sy = 0; sy < THOR_CON_SCALE; sy++) {
++			volatile uint32_t *row = (volatile uint32_t *)(uintptr_t)(SCREEN.base + (uint64_t)(y0 + r * THOR_CON_SCALE + sy) * SCREEN.stride);
++			for (uint32_t px = 0; px < cw; px++) {
++				row[x0 + px] = (px < 5 * THOR_CON_SCALE && ((bits >> (px / THOR_CON_SCALE)) & 1)) ? 0x00FFFFFF : 0;
++			}
++		}
++	}
++	thor_col++;
++}
++#endif
++
++#ifndef THOR_BRINGUP
++/* thor: read-only SPMI access through the PMIC arbiter v7 observer channel of EE 0, bus 0 (as Linux spmi-pmic-arb):
++ * APID from the core's mapping table (0x0C400000 + 0x2000 + 4*apid: ppid in bits 19:8), command EXT_READL. */
++static int
++thor_spmi_read(uint32_t sid, uint32_t periph, uint32_t reg, uint32_t *val)
++{
++	uint32_t ppid = (sid << 8) | periph, apid;
++
++	for (apid = 0; apid < 512; apid++) {
++		uint32_t m = *(volatile uint32_t *)(uintptr_t)(0x0C400000ULL + 0x2000 + 4 * apid);
++		if (m != 0 && ((m >> 8) & 0xfff) == ppid) {
++			break;
++		}
++	}
++	if (apid == 512) {
++		return -1;
++	}
++	volatile uint32_t *ch = (volatile uint32_t *)(uintptr_t)(0x0C440000ULL + 0x20ULL * apid);
++	ch[0] = (1u << 27) | ((reg & 0xff) << 4);          /* EXT_READL, 1 byte */
++	for (int i = 0; i < 100000; i++) {
++		uint32_t st = ch[2];
++		if (st & 1) {
++			*val = ch[6] & 0xff;
++			return (st & 0xe) ? -(int)st : (int)apid;
++		}
++	}
++	return -2;
++}
++
++/* thor: one 1-byte I2C read on QUP0 SE5 (FIFO mode, as Linux i2c-qcom-geni): M_IRQ status tells done / NACK / timeout */
++static void
++thor_i2c_probe(uint32_t addr)
++{
++	volatile uint32_t *se = (volatile uint32_t *)0x994000;
++	uint32_t irq = 0, data = 0xffffffff;
++	int i;
++
++	se[0x618 / 4] = 0xffffffff;                         /* SE_GENI_M_IRQ_CLEAR */
++	se[0x270 / 4] = 1;                                  /* SE_I2C_RX_TRANS_LEN */
++	se[0x600 / 4] = (2u << 27) | ((addr & 0x7f) << 9);  /* SE_GENI_M_CMD0: I2C_READ, slave address */
++	for (i = 0; i < 2000000; i++) {
++		irq = se[0x610 / 4];                            /* SE_GENI_M_IRQ_STATUS */
++		if (irq & 0x3f) {                               /* done / overrun / illegal / failure / cancel / abort */
++			break;
++		}
++	}
++	if (se[0x804 / 4] & 0x1ffffff) {                    /* SE_GENI_RX_FIFO_STATUS word count */
++		data = se[0x780 / 4];                           /* SE_GENI_RX_FIFOn */
++	}
++	print("i2c %x: m_irq=%x (nack=%d busproto=%d arb=%d) loops=%d data=%x geni_status=%x\n", (uint64_t)addr, (uint64_t)irq,
++	    (uint64_t)((irq >> 10) & 1), (uint64_t)((irq >> 12) & 1), (uint64_t)((irq >> 13) & 1), (uint64_t)i, (uint64_t)data,
++	    (uint64_t)se[0x40 / 4]);
++	if (!(irq & 0x3f)) {                                /* never finished: cancel the command */
++		se[0x604 / 4] = 4;                              /* SE_GENI_M_CMD_CTRL_REG: M_GENI_CMD_CANCEL */
++	}
++	se[0x618 / 4] = 0xffffffff;
++}
++
++/*
++ * thor bring-up: live probes. A probe swaps one instruction of a loaded driver for a branch to a trampoline here that
++ * paints block <id> at the bottom of the panel (first hit green, then magenta/yellow/cyan/white by hit count), runs
++ * the displaced instruction and branches back. With the CPU wedged, the blocks show how far the driver got.
++ */
++#define THOR_PROBES 24
++__attribute__((used, aligned(64))) uint32_t thor_probe_tramp[THOR_PROBES][8];
++__attribute__((used)) volatile uint32_t thor_probe_hits[THOR_PROBES];
++static uint8_t thor_probe_mmio[THOR_PROBES];       /* 1: x0 is an MMIO read address, 2: x8/w1 an MMIO write */
++void thor_probe_hit(void);
++void thor_probe_c(uint64_t id, uint64_t *regs);
++
++__asm__ (
++        ".text\n"
++        ".balign 16\n"
++        ".globl thor_probe_hit\n"
++        "thor_probe_hit:\n"                 /* w16 = probe id; x16/x30 saved by the trampoline */
++        "  sub sp, sp, #176\n"
++        "  stp x0, x1, [sp, #0]\n"
++        "  stp x2, x3, [sp, #16]\n"
++        "  stp x4, x5, [sp, #32]\n"
++        "  stp x6, x7, [sp, #48]\n"
++        "  stp x8, x9, [sp, #64]\n"
++        "  stp x10, x11, [sp, #80]\n"
++        "  stp x12, x13, [sp, #96]\n"
++        "  stp x14, x15, [sp, #112]\n"
++        "  stp x17, x18, [sp, #128]\n"
++        "  mrs x0, nzcv\n"
++        "  stp x0, x30, [sp, #144]\n"
++        "  mov x0, x16\n"
++        "  mov x1, sp\n"
++        "  bl thor_probe_c\n"
++        "  ldp x0, x30, [sp, #144]\n"
++        "  msr nzcv, x0\n"
++        "  ldp x0, x1, [sp, #0]\n"
++        "  ldp x2, x3, [sp, #16]\n"
++        "  ldp x4, x5, [sp, #32]\n"
++        "  ldp x6, x7, [sp, #48]\n"
++        "  ldp x8, x9, [sp, #64]\n"
++        "  ldp x10, x11, [sp, #80]\n"
++        "  ldp x12, x13, [sp, #96]\n"
++        "  ldp x14, x15, [sp, #112]\n"
++        "  ldp x17, x18, [sp, #128]\n"
++        "  add sp, sp, #176\n"
++        "  ret\n"
++);
++
++/* 32 squares, bit 31 first: 1 = white/yellow, 0 = dark blue/dark red, alternating by nibble */
++static void
++thor_probe_strip(uint32_t y, uint32_t v)
++{
++	for (int b = 31; b >= 0; b--) {
++		int odd = (b / 4) & 1;
++		uint32_t on = odd ? 0x00FFFF00 : 0x00FFFFFF, off = odd ? 0x00500000 : 0x00000060;
++		thor_fill(10 + (uint32_t)(31 - b) * 44, y, 38, 30, (v >> b) & 1 ? on : off);
++	}
++}
++
++void
++thor_probe_c(uint64_t id, uint64_t *regs)
++{
++	uint32_t n = ++thor_probe_hits[id];
++	uint32_t x = 10 + (uint32_t)(id % 12) * 85, y = 2985 + (uint32_t)(id / 12) * 70;
++
++	thor_fill(x, y, 70, 30, (n & 1) ? 0x0000FF00 : 0x0000A0FF);
++	for (int b = 0; b < 7; b++) {
++		thor_fill(x + (uint32_t)b * 10, y + 30, 9, 30, (n >> b) & 1 ? 0x00FFFFFF : 0x00303030);
++	}
++	if (thor_probe_mmio[id] == 1) {
++		thor_probe_strip(3125, (uint32_t)regs[0]);
++	} else if (thor_probe_mmio[id] == 2) {
++		thor_probe_strip(3125, (uint32_t)regs[8]);
++		thor_probe_strip(3160, (uint32_t)regs[8]);
++		/* about to issue an endpoint command: what will the core DMA? (params 2/1/0 at +0x0/+0x4/+0x8) */
++		uint64_t a = regs[8];
++		if (a >= 0x0A60C800 && a < 0x0A60CA00 && (a & 0xf) == 0xc && ((uint32_t)regs[1] & 0xf) == 6) {
++			volatile uint32_t *par = (volatile uint32_t *)(uintptr_t)(a - 0xc);
++			volatile uint32_t *dwc = (volatile uint32_t *)0x0A600000;
++			uint64_t trb = ((uint64_t)par[2] << 32) | par[1];
++			print("STARTXFER %x=%x trb %x gevnt %x:%x siz %x\n", a, regs[1], trb, (uint64_t)dwc[0xc404 / 4],
++			    (uint64_t)dwc[0xc400 / 4], (uint64_t)dwc[0xc408 / 4]);
++			if (trb != 0) {
++				volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)trb;
++				print("trb: %x %x %x %x\n", (uint64_t)t[0], (uint64_t)t[1], (uint64_t)t[2], (uint64_t)t[3]);
++			}
++			uint64_t daif, el;
++			__asm__ volatile ("mrs %0, daif\n mrs %1, CurrentEL" : "=r" (daif), "=r" (el));
++			print("daif %x el %x\n", daif, el >> 2);
++		}
++	}
++	__asm__ volatile ("dsb sy" : : : "memory");
++}
++
++static void
++thor_sync_code(void *p, uint64_t len)
++{
++	for (uint64_t a = (uintptr_t)p & ~63ULL; a < (uintptr_t)p + len; a += 64) {
++		__asm__ volatile ("dc cvau, %0" : : "r" (a) : "memory");
++	}
++	__asm__ volatile ("dsb ish" : : : "memory");
++	for (uint64_t a = (uintptr_t)p & ~63ULL; a < (uintptr_t)p + len; a += 64) {
++		__asm__ volatile ("ic ivau, %0" : : "r" (a) : "memory");
++	}
++	__asm__ volatile ("dsb ish\n isb" : : : "memory");
++}
++
++static int
++thor_probe(unsigned id, uint64_t addr)
++{
++	uint32_t *site = (uint32_t *)(uintptr_t)addr, insn = *site, *t = thor_probe_tramp[id];
++
++	if (id >= THOR_PROBES || (insn & 0x7C000000) == 0x14000000 || (insn & 0xFF000010) == 0x54000000 ||
++	    (insn & 0x7E000000) == 0x34000000 || (insn & 0x7E000000) == 0x36000000 || (insn & 0x1F000000) == 0x10000000 ||
++	    (insn & 0x3B000000) == 0x18000000) {
++		print("probe %d at %x: cannot move %x\n", (uint64_t)id, addr, (uint64_t)insn);
++		return 0;
++	}
++	int64_t go = (int64_t)(uintptr_t)t - (int64_t)addr;
++	int64_t call = (int64_t)(uintptr_t)thor_probe_hit - (int64_t)(uintptr_t)&t[2];
++	int64_t back = (int64_t)(addr + 4) - (int64_t)(uintptr_t)&t[5];
++	if (go < -0x8000000 || go >= 0x8000000 || back < -0x8000000 || back >= 0x8000000) {
++		print("probe %d at %x: out of branch range\n", (uint64_t)id, addr);
++		return 0;
++	}
++	t[0] = 0xA9BF7BF0;                                      /* stp x16, x30, [sp, #-16]! */
++	t[1] = 0x52800010 | (id << 5);                          /* movz w16, #id */
++	t[2] = 0x94000000 | ((uint32_t)(call >> 2) & 0x3FFFFFF); /* bl thor_probe_hit */
++	t[3] = 0xA8C17BF0;                                      /* ldp x16, x30, [sp], #16 */
++	t[4] = insn;
++	t[5] = 0x14000000 | ((uint32_t)(back >> 2) & 0x3FFFFFF); /* b addr + 4 */
++	thor_sync_code(t, 32);
++	*site = 0x14000000 | ((uint32_t)(go >> 2) & 0x3FFFFFF);
++	thor_sync_code(site, 4);
++	return 1;
++}
++
++/* thor: how does the apps SMMU (0x15000000) route USB's stream ID 0? read-only */
++static void
++thor_smmu_report(uint64_t usbcfg_base)
++{
++	volatile uint32_t *g0 = (volatile uint32_t *)0x15000000;
++	uint32_t cr0 = g0[0], idr0 = g0[0x20 / 4], idr1 = g0[0x24 / 4];
++	uint32_t pgshift = (idr1 >> 31) ? 16 : 12, numpage = 1u << (((idr1 >> 28) & 7) + 1);
++	uint32_t nsmr = idr0 & 0xff, found = 0;
++
++	print("smmu cr0 %x idr0 %x idr1 %x gfsr %x gfar %x nsmr %d\n", (uint64_t)cr0, (uint64_t)idr0, (uint64_t)idr1,
++	    (uint64_t)g0[0x48 / 4], (uint64_t)g0[0x40 / 4], (uint64_t)nsmr);
++	if (usbcfg_base != 0) {
++		print("usbcfg iommu ok=%x %x tbl %x dom %x\n", (uint64_t)*(volatile uint8_t *)(uintptr_t)(usbcfg_base + 0x17e38),
++		    (uint64_t)*(volatile uint8_t *)(uintptr_t)(usbcfg_base + 0x17e39),
++		    *(volatile uint64_t *)(uintptr_t)(usbcfg_base + 0x17e28), *(volatile uint64_t *)(uintptr_t)(usbcfg_base + 0x17e30));
++	}
++	for (uint32_t i = 0; i < nsmr && i < 160; i++) {
++		uint32_t smr = g0[0x800 / 4 + i], s2cr = g0[0xc00 / 4 + i];
++		uint32_t id = smr & 0x7fff, mask = (smr >> 16) & 0x7fff;
++		if (!(smr & 0x80000000u) || (id & ~mask & 0x7fff) != 0) {
++			continue;
++		}
++		found++;
++		uint32_t type = (s2cr >> 16) & 3, cb = s2cr & 0xff;
++		print("smr%d %x s2cr %x type %d cb %d", (uint64_t)i, (uint64_t)smr, (uint64_t)s2cr, (uint64_t)type, (uint64_t)cb);
++		if (type == 0) {
++			volatile uint32_t *g1 = (volatile uint32_t *)(uintptr_t)(0x15000000 + (1u << pgshift));
++			volatile uint32_t *c = (volatile uint32_t *)(uintptr_t)(0x15000000 + ((uint64_t)numpage << pgshift) + ((uint64_t)cb << pgshift));
++			print(" cbar %x sctlr %x tcr %x ttbr0 %x:%x fsr %x", (uint64_t)g1[cb], (uint64_t)c[0], (uint64_t)c[0x30 / 4],
++			    (uint64_t)c[0x24 / 4], (uint64_t)c[0x20 / 4], (uint64_t)c[0x58 / 4]);
++		}
++		print("\n");
++	}
++	print("smmu: %d SMRs match SID 0\n", (uint64_t)found);
++}
++
++/*
++ * thor: two valid SMRs matching USB's SID 0 (one left from the bootloader's session, one from UsbConfigDxe's attach)
++ * are a stream match conflict, and with sCR0.SMCFCFG set the SMMU faults the DWC3's first DMA instead of routing it.
++ * Experiment: drop all but the last match.
++ */
++static void
++thor_smmu_fix_usb(void)
++{
++	volatile uint32_t *g0 = (volatile uint32_t *)0x15000000;
++	uint32_t nsmr = g0[0x20 / 4] & 0xff, idx[8], n = 0;
++
++	for (uint32_t i = 0; i < nsmr && i < 160 && n < 8; i++) {
++		uint32_t smr = g0[0x800 / 4 + i], id = smr & 0x7fff, mask = (smr >> 16) & 0x7fff;
++		if ((smr & 0x80000000u) && (id & ~mask & 0x7fff) == 0) {
++			idx[n++] = i;
++		}
++	}
++	for (uint32_t k = 0; k + 1 < n; k++) {
++		g0[0x800 / 4 + idx[k]] = g0[0x800 / 4 + idx[k]] & ~0x80000000u;
++		__asm__ volatile ("dsb sy" : : : "memory");
++		print("smmu: SMR%d invalidated -> %x\n", (uint64_t)idx[k], (uint64_t)g0[0x800 / 4 + idx[k]]);
++	}
++}
++
++/* thor: UsbfnDwc3Dxe's context (EFI_USBFN_IO_PROTOCOL - 8, signature "usbf"), NULL if not as expected */
++static uint8_t *
++thor_usbfn_ctx(void)
++{
++	static const efi_guid usbfn_guid = { 0x32d2963a, 0xfe5d, 0x4f30, { 0xb6, 0x33, 0x6e, 0x5d, 0xc5, 0x58, 0x03, 0xcc } };
++	uint8_t *fn = NULL;
++
++	if (EFI_ERROR(BS->locate_protocol(&usbfn_guid, NULL, (void **)&fn)) || fn == NULL ||
++	    *(uint64_t *)(fn - 8) != 0x66627375) {
++		return NULL;
++	}
++	return fn - 8;
++}
++
++/* the state of the event pump (see analysis/usb-after-run-gpt.md section 7) */
++static void
++thor_usb_snapshot(const char *when)
++{
++	volatile uint32_t *dwc = (volatile uint32_t *)0x0A600000;
++	uint8_t *ctx = thor_usbfn_ctx();
++
++	print("%s: dctl=%x dsts=%x gsts=%x ev=%x evadr=%x siz=%x devten=%x\n", when, (uint64_t)dwc[0xc704 / 4],
++	    (uint64_t)dwc[0xc70c / 4], (uint64_t)dwc[0xc118 / 4], (uint64_t)dwc[0xc40c / 4], (uint64_t)dwc[0xc400 / 4],
++	    (uint64_t)dwc[0xc408 / 4], (uint64_t)dwc[0xc708 / 4]);
++	if (ctx == NULL) {
++		print("%s: no usbfn context\n", when);
++		return;
++	}
++	uint64_t q = (uint64_t)(uintptr_t)(ctx + 0x1b8), fl = (uint64_t)(uintptr_t)(ctx + 0x1c8), nfree = 0;
++	for (uint64_t e = *(uint64_t *)(ctx + 0x1c8); e != fl && e != 0 && nfree < 16; e = *(uint64_t *)(uintptr_t)e) {
++		nfree++;
++	}
++	uint64_t *ed = *(uint64_t **)(ctx + 0x200);
++	print("%s: en=%x conn=%x queue=%s free=%d evbuf %x/%x desc %x cur %x size %x\n", when, (uint64_t)ctx[0x180],
++	    (uint64_t)ctx[0x181], *(uint64_t *)(ctx + 0x1b8) == q ? "empty" : "busy", nfree, *(uint64_t *)(ctx + 0x608),
++	    (uint64_t)*(uint32_t *)(ctx + 0x610), ed != NULL ? ed[0] : 0, ed != NULL ? ed[1] : 0, ed != NULL ? ed[2] : 0);
++}
++
++/* thor: the USB path as the loader finds it again after a kernel run (screen only: USB may be what broke) */
++static void
++thor_usb_after_run(void)
++{
++	volatile uint32_t *dwc = (volatile uint32_t *)0x0A600000;
++	volatile uint32_t *g0 = (volatile uint32_t *)0x15000000;
++	volatile uint32_t *gicd = (volatile uint32_t *)0x17100000;
++
++	thor_usb_snapshot("after");
++	print("after: gusb2phycfg=%x gusb3pipectl=%x qscratch %x %x hsphy %x %x %x\n", (uint64_t)dwc[0xc200 / 4],
++	    (uint64_t)dwc[0xc2c0 / 4], (uint64_t)dwc[0xf8800 / 4], (uint64_t)dwc[0xf8810 / 4],
++	    (uint64_t)*(volatile uint32_t *)0x088E3000, (uint64_t)*(volatile uint32_t *)0x088E3004,
++	    (uint64_t)*(volatile uint32_t *)0x088E3008);
++	print("after: smmu cr0=%x gfsr=%x gfsynr0=%x gfar=%x gicd_ctlr=%x\n", (uint64_t)g0[0], (uint64_t)g0[0x48 / 4],
++	    (uint64_t)g0[0x50 / 4], (uint64_t)g0[0x40 / 4], (uint64_t)gicd[0]);
++	thor_smmu_report(0);
++	thor_i2c_probe(0x4f);
++	thor_smmu_fix_usb();
++	thor_usb_restart();
++	thor_usb_snapshot("restarted");
++}
++
++/* probe the first HandleEvent's path through UsbfnDwc3Dxe (RVAs from its disassembly) */
++__attribute__((unused)) static void
++thor_probes_usb(void)
++{
++	static const efi_guid usbfn_guid = { 0x32d2963a, 0xfe5d, 0x4f30, { 0xb6, 0x33, 0x6e, 0x5d, 0xc5, 0x58, 0x03, 0xcc } };
++	static const uint32_t rva[] = {   /* round 3: the EP0 SETUP callback 0x6f44 (round 2: entered, never left) */
++		0x6f5c, 0x6f80, 0x6fe8, 0x7000, 0x7014, 0x7054, 0x70c8,      /* 0x6f44 steps */
++		0x9dc8, 0x9e24, 0x9f10, 0x9ea8, 0x9ff0,                      /* 0x9da8 (start transfer) */
++		0x9360, 0x9390, 0x9ec0, 0xa008, 0xa038, 0xaa70,              /* 0x925c DEPCMD, its wait 0xaa10 */
++		0x70dc, 0x70ec, 0x70fc, 0x3f0c,                              /* error exits, back in 0x3868 */
++		0xbff8, 0xc038,                                              /* MMIO read [x0], MMIO write [x8] = w1 */
++	};
++	uint8_t *fn = NULL;
++
++	thor_probe_mmio[22] = 1;
++	thor_probe_mmio[23] = 2;
++	if (EFI_ERROR(BS->locate_protocol(&usbfn_guid, NULL, (void **)&fn)) || fn == NULL) {
++		print("probes: no usbfn\n");
++		return;
++	}
++	uint64_t eh = *(uint64_t *)(fn + 0x48), base = eh - 0x2e78;
++	uint8_t *dev = fn - 8, *cfg = *(uint8_t **)(dev + 0xa8);
++	print("usbfn %x base %x sig %x/%x dev+180=%x 181=%x 17c=%x 1e0=%x cfg %x +90=%x +30=%x\n", (uint64_t)(uintptr_t)fn,
++	    base, (uint64_t)*(uint32_t *)(uintptr_t)(base + 0x2e78), (uint64_t)*(uint32_t *)(uintptr_t)(base + 0x61e0),
++	    (uint64_t)dev[0x180], (uint64_t)dev[0x181], (uint64_t)*(uint32_t *)(dev + 0x17c), *(uint64_t *)(dev + 0x1e0),
++	    (uint64_t)(uintptr_t)cfg, (uint64_t)cfg[0x90], *(uint64_t *)(cfg + 0x30));
++	if (*(uint32_t *)(uintptr_t)(base + 0x2e78) != 0xd10183ff || *(uint32_t *)(uintptr_t)(base + 0x61e0) != 0xa9bc7bfd) {
++		print("probes: UsbfnDwc3Dxe not as expected\n");
++		return;
++	}
++	thor_smmu_report(*(uint64_t *)(cfg + 0x30) - 0x14d0);
++	unsigned n = 0;
++	for (unsigned i = 0; i < sizeof(rva) / sizeof(rva[0]); i++) {
++		n += thor_probe(i, base + rva[i]);
++	}
++	volatile uint32_t *dwc = (volatile uint32_t *)0x0A600000;
++	print("gevnt %x:%x siz %x trbpool %x loader %x\n", (uint64_t)dwc[0xc404 / 4], (uint64_t)dwc[0xc400 / 4],
++	    (uint64_t)dwc[0xc408 / 4], *(uint64_t *)(dev + 0x608), (uint64_t)(uintptr_t)&thor_probe_hits);
++	print("probes: %d set\n", (uint64_t)n);
++}
++
++/* thor: vote a PMIC power client through Qualcomm's NPA protocol, as UsbConfigDxe does
++ * (protocol +0x10 CreateSyncClientEx(resource, client, 0x40, 0, NULL, &handle); +0x28 IssueRequest(handle, value)) */
++static void
++thor_npa_vote(const char *resource, const char *client, uint64_t value)
++{
++	static const efi_guid npa_guid = { 0x79d6c870, 0x725e, 0x489e, { 0xa0, 0xa1, 0x27, 0xe7, 0xa5, 0xd0, 0xcb, 0x35 } };
++	uint8_t *npa = NULL;
++	void *handle = NULL;
++
++	if (EFI_ERROR(BS->locate_protocol(&npa_guid, NULL, (void **)&npa)) || npa == NULL) {
++		print("npa: protocol not found\n");
++		return;
++	}
++	efi_status (EFIAPI *create)(const char *, const char *, uint32_t, uint32_t, void *, void **) =
++	    *(efi_status (EFIAPI **)(const char *, const char *, uint32_t, uint32_t, void *, void **))(npa + 0x10);
++	efi_status (EFIAPI *issue)(void *, uint64_t) = *(efi_status (EFIAPI **)(void *, uint64_t))(npa + 0x28);
++	efi_status cs = create(resource, client, 0x40, 0, NULL, &handle);
++	efi_status is = handle != NULL ? issue(handle, value) : (efi_status)-1;
++	print("npa %s=%d: create=%x handle=%x issue=%x\n", resource, value, cs, (uint64_t)(uintptr_t)handle, is);
++}
++
++static void
++thor_pmic_report(const char *when)
++{
++	static const struct { const char *name; uint32_t sid, periph; uint8_t regs[6]; } p[] = {
++		{ "ldo2b", 1, 0x41, { 0x04, 0x05, 0x08, 0x46, 0x40, 0x41 } },  /* type subtype status1 en_ctl vset_lb vset_ub */
++		{ "gpio7c", 2, 0x8e, { 0x04, 0x08, 0x40, 0x44, 0x46, 0x10 } }, /* type status1 mode dig_out_src en_ctl int_rt */
++	};
++	for (unsigned k = 0; k < sizeof(p) / sizeof(p[0]); k++) {
++		uint32_t v[6] = { 0 };
++		int a = 0;
++		for (int r = 0; r < 6; r++) {
++			a = thor_spmi_read(p[k].sid, p[k].periph, p[k].regs[r], &v[r]);
++		}
++		print("%s %s apid=%d: %x %x %x %x %x %x\n", when, p[k].name, (uint64_t)(int64_t)a, (uint64_t)v[0], (uint64_t)v[1],
++		    (uint64_t)v[2], (uint64_t)v[3], (uint64_t)v[4], (uint64_t)v[5]);
++	}
++}
++#endif
++
+ static uint64_t win_base, win_size; /* XNU's physical memory window, claimed once */
+ static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
+ static char last_result[64] = "idle";
+@@ -2830,6 +3464,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	uint32_t desc_ver;
+ 	struct payload_info pi;
+ 
++	/* A failed DMA restore pins the previous run's memory; never load another kernel over it. */
++	if (hc_recovery_failed) return 0;
+ 	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
+ 		print("no kernel in payload\n");
+ 		return 0;
+@@ -3036,7 +3672,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		charger_start();
+ 	}
+ 	if (ufs_requested >= 2) {
+-		hc_init();              /* (ufs_native=: UEFI's transfer list kept, before anything reads) */
++		if (!hc_init()) return 0;   /* failed ownership recovery forbids all firmware I/O */
+ 	}
+ 	if (ufs_requested >= 1) {
+ 		ufs_survey();
+@@ -3105,6 +3741,19 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		ba->video.v_height = SCREEN.height;
+ 		ba->video.v_depth = 32;
+ 	}
++#ifdef THOR_VIDEO_BASE
++	/*
++	 * thor: the bootloader's splash framebuffer, in the reserved splash region, is still scanned out
++	 * and needs no driver. Bit 0 tells initialize_screen the address is physical, so it maps it
++	 * itself; v_display = 0 is text mode, which is what draws the kernel log there.
++	 */
++	ba->video.v_baseAddr = THOR_VIDEO_BASE | 1;
++	ba->video.v_display = 0;
++	ba->video.v_rowBytes = THOR_VIDEO_STRIDE;
++	ba->video.v_width = THOR_VIDEO_WIDTH;
++	ba->video.v_height = THOR_VIDEO_HEIGHT;
++	ba->video.v_depth = 32;
++#endif
+ 	/*
+ 	 * No "-v" by default: on the phone the verbose console is a text
+ 	 * framebuffer that scrolls 10 MB per line and slows boot to a crawl.
+@@ -3209,6 +3858,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	const struct platform *plat = PLAT;
+ 	struct dt_writer w = { .base = (uint8_t *)dt_pa, .cur = (uint8_t *)dt_pa, .end = (uint8_t *)(dt_pa + dt_max), .depth = 0 };
+ 	uint64_t cntfrq = READ_SYSREG(CNTFRQ_EL0);
++	if (cntfrq == 0) cntfrq = plat->timer_freq_fallback;
+ 	uint64_t ranges[3] = { 0, plat->io_base, plat->io_size };
+ 	uint64_t reg2[2];
+ 	uint8_t seed[64];
+@@ -3428,8 +4078,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	dt_begin(&w, "gic");
+ 	dt_prop_str(&w, "device_type", "interrupt-controller");
+ 	dt_prop_str(&w, "compatible", "arm,gic-v3");
+-	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base, 0x100000 };
++	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base, plat->gic_redist_size };
+ 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
++	dt_prop_u64(&w, "redistributor-stride", plat->gic_redist_stride);
+ 	dt_end(&w);
+ 	if (plat->uart != 0) {
+ 		dt_begin(&w, "uart0");
+@@ -3459,6 +4110,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
+ 	}
+ 	print("jumping to %x\n", entry_va + slide);
++#ifndef THOR_BRINGUP
++	if (PLAT == &platform_thor_uefi) {
++		thor_usb_snapshot("before");
++	}
++#endif
+ 	flush_log();
+ 	screen_quiet_before_run = screen_quiet;
+ 	screen_quiet = 1;               /* the screen is the kernel's now; the log still takes every line */
+@@ -3486,8 +4142,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 				}
+ 			}
+ 		}
++#ifndef THOR_BRINGUP
+ 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+ 		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
++#endif
+ 		flush_dcache(phys_base, top);
+ 		if (checkpoint == CHECKPOINT_SELFTEST) {
+ 			/* Do not enter the kernel at all: exercise only the return path. */
+@@ -3573,6 +4231,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	}
+ 	const char *klog = (const char *)loader_ctx[CTX_LOG_PA];
+ 	uint64_t klog_len = loader_ctx[CTX_LOG_LEN];
++#ifdef THOR_BRINGUP
++	/* Check before compose_logs or console output can dereference the returned pointer. */
++	if (checkpoint != CHECKPOINT_SELFTEST && klog_len != 0 &&
++	    !thor_log_range_valid((const unsigned char *)klog, loader_ctx[CTX_LOG_PA], klog_len)) {
++		set_result("bad-kernel-log", 0, 0);
++		return 0;
++	}
++#endif
+ 	uint64_t reason = loader_ctx[CTX_REASON];
+ 	if (checkpoint == CHECKPOINT_SELFTEST) {
+ 		print("return-path self test passed\n");
+@@ -3595,6 +4261,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		}
+ 	}
+ 	write_logs(klog, klog_len);
++#ifndef THOR_BRINGUP
++	if (PLAT == &platform_thor_uefi) {
++		thor_usb_after_run();
++	}
++#endif
+ 	return 1;
+ }
+ 
+@@ -3716,7 +4387,26 @@ usb_wait(uint8_t endpoint)
+ 		uint64_t size = 0;
+ 		usb_device_event_data data;
+ 
++#ifndef THOR_BRINGUP
++		static int he_calls;
++		if (PLAT == &platform_thor_uefi && he_calls < 3) {
++			print("he%d> ", (uint64_t)he_calls);
++		}
++#endif
+ 		USB->handle_event(&msg, &size, &data);
++#ifndef THOR_BRINGUP
++		if (PLAT == &platform_thor_uefi && he_calls < 3) {
++			print("<he%d msg=%d\n", (uint64_t)he_calls, (uint64_t)msg);
++		}
++		he_calls++;
++		if (PLAT == &platform_thor_uefi && msg != UsbDeviceEventNoEvent) {
++			static int traced;
++			if (traced++ < 40) {
++				print("usb ev %d size %d state %d ep %x st %d\n", (uint64_t)msg, size, (uint64_t)data.device_state,
++				    (uint64_t)data.transfer.endpoint_index, (uint64_t)data.transfer.status);
++			}
++		}
++#endif
+ 		if (msg == UsbDeviceEventDeviceStateChange) {
+ 			usb_connected = (data.device_state == UsbDeviceStateConnected);
+ 			return -1;
+@@ -3735,6 +4425,21 @@ usb_wait(uint8_t endpoint)
+ 		if (READ_SYSREG(CNTVCT_EL0) - last_pet > freq) {
+ 			last_pet = READ_SYSREG(CNTVCT_EL0);
+ 			wdt_pet();
++#ifndef THOR_BRINGUP
++			/* thor: heartbeat (white/black, every second) and cable state (green connected, blue not) */
++			if (PLAT == &platform_thor_uefi) {
++				static uint32_t beat, secs;
++				beat ^= 1;
++				if ((++secs & 1) == 0) {
++					uint64_t ctl = 0, since = 0;
++					uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
++					print("t=%d wdt st=%x ctl=%x since_pet=%d armed=%d conn=%d\n", (uint64_t)secs, st, ctl, since,
++					    (uint64_t)wdt_armed, (uint64_t)usb_connected);
++				}
++				thor_fill(1040, SCREEN.height - 330, 160, 160, beat ? 0x00FFFFFF : 0x00000000);
++				thor_fill(1240, SCREEN.height - 330, 160, 160, usb_connected ? 0x0000FF00 : 0x000000FF);
++			}
++#endif
+ 		}
+ 	}
+ }
+@@ -3808,6 +4513,12 @@ fb_command(char *cmd)
+ 	/* a kernel runs on another core, with a live block or without one (running_live alone is NULL without) */
+ 	int busy = run_active;
+ 
++	/* Pin all run/DMA buffers after uncertain recovery; queries and log upload remain available. */
++	if (hc_recovery_failed && (starts_with(cmd, "download:") || starts_with(cmd, "oem ramdisk") ||
++	    starts_with(cmd, "oem run") || starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang"))) {
++		fb_reply("FAIL", "storage recovery failed; memory is pinned");
++		return;
++	}
+ 	{
+ 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
+ 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
+@@ -3975,6 +4686,8 @@ fb_command(char *cmd)
+ 			set_result("running", cp, 0);
+ 			fb_reply("OKAY", "");
+ 			log_len = 0;
++			last_klog = NULL;
++			last_klog_len = 0;
+ 			print("== XNULOADER run (usb) ==\n");
+ 			if (!run_kernel(have_cp, cp)) {
+ 				set_result("not-started", 0, 0);
+@@ -3992,7 +4705,7 @@ fb_command(char *cmd)
+ 			if (busy && running_live != NULL) {
+ 				compose_live_log(running_live, running_slide);
+ 			} else {
+-				compose_logs(NULL, 0);
++				compose_logs(last_klog, last_klog_len);
+ 			}
+ 			fb_reply("OKAY", "");
+ 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
+@@ -4043,10 +4756,44 @@ usb_poll_command(void)
+ 	fb_command(cmd);
+ }
+ 
++#ifndef THOR_BRINGUP
++static int
++thor_platform(void)
++{
++	return PLAT == &platform_thor_uefi;
++}
++
++/*
++ * thor: after a kernel run the USB device stops answering (fastboot sees no serial, bulk OUT times out). Start it
++ * over: abort what the loader may have left queued, StartEx again with the same descriptors (it stops the
++ * controller first), forget the old connection; the host enumerates it anew.
++ */
++static void
++thor_usb_restart(void)
++{
++	if (USB == NULL) {
++		return;
++	}
++	efi_status ai = USB->abort_xfer(USB_EP_IN), ao = USB->abort_xfer(USB_EP_OUT);
++	usb_rx_queued = 0;
++	usb_connected = 0;
++	print("usb restart: abort in %x out %x\n", ai, ao);
++	if (!usb_start()) {
++		print("usb restart: start failed\n");
++	}
++	thor_smmu_fix_usb();
++}
++#endif
++
+ static void
+ usb_command_loop(void)
+ {
+ 	screen_quiet = 1;
++#ifndef THOR_BRINGUP
++	if (PLAT == &platform_thor_uefi) {
++		print("usb: command loop, connected=%d\n", (uint64_t)usb_connected);
++	}
++#endif
+ 	for (;;) {
+ 		char cmd[128];
+ 		int64_t n;
+@@ -4308,16 +5055,57 @@ print_banner(void)
+ 	print("\n");
+ }
+ 
++static efi_status
++select_platform(void)
++{
++	static const efi_guid gop_guid = EFI_GOP_GUID;
++	int qemu = firmware_is_qemu(ST);
++
++	PLAT = NULL;
++	GOP = NULL;
++	memset(&SCREEN, 0, sizeof(SCREEN));
++	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP == NULL || GOP->mode == NULL ||
++	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
++		GOP = NULL;
++	} else {
++		SCREEN.base = GOP->mode->fb_base;
++		SCREEN.width = GOP->mode->info->width;
++		SCREEN.height = GOP->mode->info->height;
++		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
++	}
++	if (qemu) {
++		PLAT = &platform_qemu_virt;
++		if (SCREEN.base != 0) ramfb_phone_screen();
++	} else if (SCREEN.base == 0xE1000000ULL) {
++		PLAT = &platform_redwood;
++#ifndef THOR_BRINGUP
++	} else if (SCREEN.base == 0xB8000000ULL && SCREEN.width == 1440 && SCREEN.height == 3200) {
++		PLAT = &platform_thor_uefi;
++#endif
++	} else {
++		print("unsupported platform: no verified device or QEMU firmware table; nothing started\n");
++		return EFI_UNSUPPORTED;
++	}
++	return 0;
++}
++
+ efi_status EFIAPI
+ efi_main(efi_handle image, efi_system_table *st)
+ {
+-	static const efi_guid gop_guid = EFI_GOP_GUID;
+ 	struct payload_info pi;
+ 
+ 	ST = st;
+ 	BS = st->bs;
+ 	IMAGE = image;
+ 
++	/* Reject unknown hardware before the fixed payload address or any platform MMIO is touched. */
++	if (EFI_ERROR(select_platform())) return EFI_UNSUPPORTED;
++#ifndef THOR_BRINGUP
++	if (PLAT == &platform_thor_uefi) {
++		thor_fill(0, 0, SCREEN.width, SCREEN.height, 0);
++		thor_con = 1;
++	}
++#endif
+ 	BS->set_watchdog_timer(0, 0, 0, NULL);
+ 	/* no payload in memory (nobody put one there): the volume this loader came from may have one, as a UEFI boot loader's does */
+ 	if (((const struct payload_header *)PAYLOAD_BASE)->magic != PAYLOAD_MAGIC) {
+@@ -4334,20 +5122,7 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
+ 	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
+ 
+-	PLAT = &platform_qemu_virt;
+-	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
+-	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
+-		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
+-	} else {
+-		SCREEN.base = GOP->mode->fb_base;
+-		SCREEN.width = GOP->mode->info->width;
+-		SCREEN.height = GOP->mode->info->height;
+-		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
+-		if (SCREEN.base == 0xE1000000ULL) {
+-			PLAT = &platform_redwood;
+-		} else {
+-			ramfb_phone_screen();
+-		}
++	if (SCREEN.base != 0) {
+ 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+ 	}
+ 	print("platform %s\n", PLAT->name);
+@@ -4356,7 +5131,90 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	wdt_arm();
+ 
+ 	int have_payload = parse_payload(&pi, 0);
++#ifndef THOR_BRINGUP
++	if (PLAT == &platform_thor_uefi) {
++		/* thor: the shared I2C SE (QUP0 SE5) the eUSB2 repeater sits on: firmware/protocol, FIFO disabled?, status */
++		volatile uint32_t *se = (volatile uint32_t *)0x994000;
++		print("se5: fw=%x s_fw=%x if_dis=%x status=%x m_clk=%x dma=%x hw0=%x\n", (uint64_t)se[0x68 / 4],
++		    (uint64_t)se[0x6c / 4], (uint64_t)se[0x64 / 4], (uint64_t)se[0x40 / 4], (uint64_t)se[0x48 / 4],
++		    (uint64_t)se[0x258 / 4], (uint64_t)se[0xe24 / 4]);
++		thor_pmic_report("pre");
++		/* SE5 I2C pins in TLMM (GPIO206 SDA, GPIO207 SCL: function qup5, pull-up) and the SE's own view of the lines */
++		for (uint64_t g = 206; g <= 207; g++) {
++			volatile uint32_t *tl = (volatile uint32_t *)(uintptr_t)(0x0F100000ULL + g * 0x1000);
++			uint32_t cfg = tl[0];
++			print("gpio%d cfg=%x (pull=%d func=%d drv=%d oe=%d) inout=%x\n", g, (uint64_t)cfg, (uint64_t)(cfg & 3),
++			    (uint64_t)((cfg >> 2) & 0xf), (uint64_t)((cfg >> 6) & 7), (uint64_t)((cfg >> 9) & 1), (uint64_t)tl[1]);
++		}
++		print("se5: ios=%x out_ctrl=%x clk_sel=%x m_irq=%x force_def=%x\n", (uint64_t)se[0x908 / 4], (uint64_t)se[0x24 / 4],
++		    (uint64_t)se[0x7c / 4], (uint64_t)se[0x610 / 4], (uint64_t)se[0x20 / 4]);
++		thor_i2c_probe(0x4f);
++		thor_i2c_probe(0x08);
++		thor_i2c_probe(0x42);
++		thor_i2c_probe(0x1c);
++		/* Experiment: power the eUSB2 repeater (vdd3 = ldob2 behind /pmic/client/usb_hs1) and ask it again */
++		thor_npa_vote("/pmic/client/usb_hs1", "thor_usb_hs1", 2);
++		thor_npa_vote("/pmic/client/usb_ss1", "thor_usb_ss1", 2);
++		{
++			uint64_t t0 = READ_SYSREG(CNTVCT_EL0), f = READ_SYSREG(CNTFRQ_EL0);
++			while (READ_SYSREG(CNTVCT_EL0) - t0 < f / 50) {      /* 20 ms */
++			}
++		}
++		thor_i2c_probe(0x4f);
++	}
++#endif
+ 	if (have_payload && pi.usb_mode && usb_start()) {
++#ifndef THOR_BRINGUP
++		if (PLAT == &platform_thor_uefi) {
++			/* thor: is the CPU (and the panel) still alive after start_ex, and what does the DWC3 core say?
++			 * DCTL bit31 run/stop (D+ pull-up), DSTS link state 21:18 / speed 2:0, GSTS bus error, event count */
++			volatile uint32_t *dwc = (volatile uint32_t *)0x0A600000;
++			uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
++			for (int i = 0; i < 2; i++) {
++				uint64_t t0 = READ_SYSREG(CNTVCT_EL0);
++				while (READ_SYSREG(CNTVCT_EL0) - t0 < freq / 2) {
++				}
++				wdt_pet();
++				print("d%d dctl=%x dsts=%x gsts=%x ev=%x gctl=%x\n", (uint64_t)i, (uint64_t)dwc[0xc704 / 4],
++				    (uint64_t)dwc[0xc70c / 4], (uint64_t)dwc[0xc118 / 4], (uint64_t)dwc[0xc40c / 4], (uint64_t)dwc[0xc110 / 4]);
++			}
++			/* which register block hangs the bus on the first HandleEvent? read each candidate, address first */
++			static const uint64_t probe[] = {
++				0x0A6F8800, 0x0A6F8810,                 /* DWC3 QSCRATCH (in the core's 1 MB) */
++				0x088E3000, 0x088E3004, 0x088E3008,     /* eUSB2 PHY */
++				0x088E2000,                             /* EUD enable */
++				0x088E8000, 0x088E9C14, 0x088E9C00,     /* USB3/DP QMP PHY: base, PCS status, PCS sw reset */
++				0x0C276000,                             /* EUD detect (AOSS) */
++			};
++			for (unsigned k = 0; k < sizeof(probe) / sizeof(probe[0]); k++) {
++				print("rd %x: ", probe[k]);
++				print("%x\n", (uint64_t)*(volatile uint32_t *)(uintptr_t)probe[k]);
++			}
++			print("probe done\n");
++			/* Experiment: start the controller ourselves (DCTL.RUN_STOP, i.e. the D+ pull-up), bypassing HandleEvent,
++			 * and watch link state / events: a host that notices us proves the eUSB2 PHY + repeater path works. */
++#if 0           /* the manual RUN_STOP experiment (done: no events without the repeater powered) */
++			dwc[0xc704 / 4] |= 0x80000000u;
++			for (int i = 0; i < 10; i++) {
++				uint64_t t0 = READ_SYSREG(CNTVCT_EL0);
++				while (READ_SYSREG(CNTVCT_EL0) - t0 < freq) {
++				}
++				wdt_pet();
++				uint32_t dsts = dwc[0xc70c / 4];
++				print("rs%d dctl=%x dsts=%x lnk=%d spd=%d ev=%x\n", (uint64_t)i, (uint64_t)dwc[0xc704 / 4], (uint64_t)dsts,
++				    (uint64_t)((dsts >> 18) & 0xf), (uint64_t)(dsts & 7), (uint64_t)dwc[0xc40c / 4]);
++			}
++#endif
++			thor_pmic_report("post");
++#ifdef THOR_PROBES_USB
++			thor_probes_usb();      /* live probes on UsbfnDwc3Dxe (how the SMMU conflict below was found) */
++#endif
++		}
++		if (PLAT == &platform_thor_uefi) {
++			/* before the first HandleEvent: the DWC3's first DMA must not hit a stream match conflict */
++			thor_smmu_fix_usb();
++		}
++#endif
+ 		flush_log();
+ 		usb_command_loop();
+ 	}
+-- 
+2.55.0.windows.3
+

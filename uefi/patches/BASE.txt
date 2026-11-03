@@ -1,0 +1,6 @@
+Mu-Silicium (https://github.com/Project-Silicium/Mu-Silicium)  e51cd877e31c8fbb322032dc4cb6715e83d25ad3
+Mu_Basecore (submodule of Mu-Silicium)                          cfb93724a06ff86ff5ba971413368a7809ee42a5
+
+silicium.patch     git diff of Mu-Silicium at that commit (boot shim, PlatformPei, BootManager with the HakiOS loader; the .bmp changes are left out)
+mu_basecore.patch  git diff of Mu_Basecore at that commit (generic timer, exception handler diagnostics)
+The new files are in uefi/ under the same paths.

@@ -1,0 +1,6 @@
+# devices/thor/drivers/input/conf: the Xiaomi 12S Ultra's own input drivers (docs/porting/drivers.md).
+
+driver FTS
+	file    bsd/dev/hakios.fts.c
+	help    the touch screen of the Xiaomi 12S Ultra: an ST FingerTip (FTM5) on SPI, QUP wrap 0 serial engine 4,
+	help    polled (fts_touch=1; fts_layout=0|1, fts_xmax=, fts_ymax=, fts_flip=, fts_spi_hz=, fts_poll_us=, fts_delay=)
