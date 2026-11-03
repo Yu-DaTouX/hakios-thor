@@ -4,10 +4,10 @@
 iOS 16.5 用户态：从 `launchd` 到 SpringBoard 主屏幕，跑在手机自己的屏幕上，触摸可用。全程在内存中运行（`fastboot boot`），
 不刷写任何分区。
 
-*Xiaomi 12S Ultra boots the real iOS 16.5 userland (SpringBoard home screen, touch) on HakiOS, RAM-only. Help wanted: GPU and Wi-Fi.*
+*Xiaomi 12S Ultra boots the real iOS 16.5 userland (SpringBoard home screen, touch) on HakiOS, RAM-only.*
 
 内核与 loader 的改动以补丁形式放在 [kernel/](kernel/)（基于上游 HakiOS 内核仓库）。
-**正在招募志愿者**：GPU（Adreno 730）和 Wi‑Fi（QCA6490）是最大的两块空缺，见 [docs/open-tasks.md](docs/open-tasks.md)。
+尚未完成：GPU（Adreno 730）和 Wi‑Fi（QCA6490）等，见 [docs/open-tasks.md](docs/open-tasks.md)。
 
 ## 我们做了什么
 
