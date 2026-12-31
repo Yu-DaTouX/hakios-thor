@@ -19,21 +19,23 @@ for t, ty in P:
     if ty == 1 and start is None: start = t
     if ty == 3 and start is not None: G.append((start, t + 300000)); start = None
 print(f'{len(P)} samples, {len(S)} swaps, {len(V)} frames on panel, {len(G)} gestures, {len(A)} commits')
-allint = []
+intervals = {}
 for g0, g1 in G:
-    done = [v[3] for v in V if g0 <= v[3] <= g1]
-    iv = [b - a for a, b in zip(done, done[1:])]
-    allint += iv
-    cp = [v[3] - v[2] for v in V if g0 <= v[3] <= g1]
+    panel = [v for v in V if g0 <= v[3] <= g1]
+    # Gesture tails can overlap. Each frame has a unique predecessor in sorted V.
+    current = {b: b[3] - a[3] for a, b in zip(panel, panel[1:])}
+    intervals.update(current)
+    iv = current.values()
+    cp = [v[3] - v[2] for v in panel]
     ld = [l for t, l in U if g0 <= t <= g1 + 500000]
     avg = [sum(c) // len(c) for c in zip(*ld)] if ld else []
     dur = (g1 - g0) / 1e6
-    fps = len(done) / dur if dur else 0
+    fps = len(panel) / dur if dur else 0
     over = sum(1 for x in iv if x > 18000)
-    print(f'{g0/1e6:9.3f}s {dur:5.2f}s frames {len(done):3d} ({fps:4.1f}/s) over16.7 {over:3d}/{len(iv)} '
+    print(f'{g0/1e6:9.3f}s {dur:5.2f}s frames {len(panel):3d} ({fps:4.1f}/s) over16.7 {over:3d}/{len(iv)} '
           f'max {max(iv)/1000 if iv else 0:6.1f}ms copy avg {sum(cp)/len(cp)/1000 if cp else 0:4.1f}ms  cpu {avg}')
-if allint:
-    allint.sort(); n = len(allint)
+if intervals:
+    allint = sorted(intervals.values()); n = len(allint)
     print(f'all gestures: {n} intervals, median {allint[n//2]/1000:.1f} ms, p90 {allint[n*9//10]/1000:.1f} ms, '
           f'over18ms {sum(1 for x in allint if x > 18000)*100//n}%, over34ms {sum(1 for x in allint if x > 34500)*100//n}%')
 # commit lines: main woke -> commit began -> end
